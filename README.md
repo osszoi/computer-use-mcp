@@ -331,6 +331,37 @@ $ python3 -m cu.keytest
 It types into a scratch xterm running `cat > file` and compares the bytes that
 actually arrived, so layout translation errors cannot hide.
 
+## Sharing one desktop between sessions
+
+The virtual devices can only be owned by one process at a time — two would
+create two device pairs fighting over a single cursor. But a session only
+*needs* them while it is actually clicking or typing, which is a tiny fraction
+of the time it spends thinking.
+
+So the driver is taken on demand and handed back after a few seconds idle.
+A session that wants it waits rather than failing, and the handoff happens with
+nobody killing a process:
+
+```
+$ python3 -m cu.sharetest
+
+  [PASS] both servers start and list tools
+  [PASS] both can read desktop state simultaneously
+  [PASS] both can screenshot simultaneously
+  [PASS] no driver was taken just to look
+  [PASS] A takes the driver when it acts
+  [PASS] B takes over once A goes idle, without anyone being killed
+  [PASS] still only one device pair after the handoff
+```
+
+**Looking never takes the lease.** Screenshots, zoom and window listing are
+ffmpeg and X queries, not uinput, so any number of sessions can watch the same
+screen at once. Only input contends.
+
+Re-acquiring costs ~73ms — cheap enough that holding on between actions buys
+almost nothing, which is why `idle_release_seconds` defaults to 3. A failed
+acquire names the process holding it rather than just refusing.
+
 ## Guards
 
 **Touch to abort.** Any input from your real keyboard or mouse aborts whatever
@@ -413,6 +444,7 @@ cu/keymap.py    libxkbcommon: char -> (scancode, modifiers)
 cu/keyboard.py  typing, chords, Unicode fallback, EVIOCGKEY pre-flight
 cu/guard.py     abort latch, lock/VT, rate caps, secret scan, audit log
 cu/config.py    config.toml loader with env overrides
+cu/lease.py     on-demand driver ownership, so sessions can share the desktop
 cu/protocol.py  MCP stdio transport (JSON-RPC 2.0, dependency-free)
 cu/server.py    the two tools; python3 -m cu.server
 bin/computer-use-mcp   launcher used by the MCP config entry
@@ -425,6 +457,7 @@ python3 -m cu.focustest   focus contract
 python3 -m cu.keytest     keyboard round-trip
 python3 -m cu.guardtest   guards (--live to abort it yourself)
 python3 -m cu.servertest  MCP server over a real pipe
+python3 -m cu.sharetest   two sessions sharing one desktop
 python3 -m cu.settings    what configuration is in effect
 python3 -m cu.typespeed   type a sample at a given WPM
 ```

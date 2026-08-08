@@ -57,6 +57,20 @@ def _lock_path():
     return os.path.join(runtime, "claude-computer-use.lock")
 
 
+def _lock_holder(path):
+    """Describe whoever currently holds the lock, for a useful error."""
+    try:
+        with open(path) as fh:
+            pid = int(fh.read().split()[0])
+    except (OSError, ValueError, IndexError):
+        return "(unknown pid)"
+    try:
+        with open(f"/proc/{pid}/comm") as fh:
+            return f"(pid {pid}, {fh.read().strip()})"
+    except OSError:
+        return f"(pid {pid}, no longer running)"
+
+
 class DriverSession:
     def __init__(self, policy=None):
         self.pointer = None
@@ -125,10 +139,10 @@ class DriverSession:
 
     # --- lifecycle ---
 
-    def start(self, bind_timeout=3.0):
+    def start(self, bind_timeout=3.0, lock_timeout=0.0):
         if self._started:
             return self
-        self._acquire_lock()
+        self._acquire_lock(lock_timeout)
         try:
             self.x11 = X11()
             self.width, self.height = self.x11.screen_size()
@@ -171,18 +185,34 @@ class DriverSession:
             raise
         return self
 
-    def _acquire_lock(self):
+    def _acquire_lock(self, timeout=0.0):
+        """Take the machine-wide driver lock, optionally waiting for it.
+
+        Only one driver may own the virtual devices at a time -- two would
+        create two device pairs fighting over one cursor. But the holder
+        releases between actions, so waiting briefly usually succeeds and lets
+        another Claude Code session take over without anyone killing anything.
+        """
         path = _lock_path()
         self._lock_fd = os.open(path, os.O_CREAT | os.O_RDWR, 0o600)
-        try:
-            fcntl.flock(self._lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except OSError as exc:
-            os.close(self._lock_fd)
-            self._lock_fd = None
-            raise UinputError(
-                f"another computer-use driver already holds {path}. "
-                "Two servers would create two device pairs."
-            ) from exc
+        deadline = time.monotonic() + max(0.0, timeout)
+        while True:
+            try:
+                fcntl.flock(self._lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except OSError:
+                if time.monotonic() >= deadline:
+                    holder = _lock_holder(path)
+                    os.close(self._lock_fd)
+                    self._lock_fd = None
+                    raise UinputError(
+                        f"the desktop driver is busy: another session "
+                        f"{holder} is using it. It is released between "
+                        "actions, so retrying in a few seconds usually works."
+                    )
+                time.sleep(0.15)
+        os.ftruncate(self._lock_fd, 0)
+        os.lseek(self._lock_fd, 0, os.SEEK_SET)
         os.write(self._lock_fd, f"{os.getpid()}\n".encode())
 
     def _install_handlers(self):

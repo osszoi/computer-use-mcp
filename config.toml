@@ -70,3 +70,23 @@ secret_patterns = [
 audit_capture_frames = true
 audit_max_frames = 500
 audit_max_age_days = 7
+
+
+[driver]
+
+# The virtual input devices can only be owned by one process at a time -- two
+# would create two device pairs fighting over a single cursor. So they are taken
+# on demand and handed back after this many seconds of not being used, which
+# lets several Claude Code sessions share the desktop without killing anything.
+# Looking at the screen (screenshots, zoom, window lists) never takes the lease,
+# so any number of sessions can watch at once.
+#
+# Re-acquiring costs about 73ms, so holding on between actions buys very little
+# and a short window makes switching sessions feel immediate.
+idle_release_seconds = 3.0
+
+# How long to wait for another session to hand the driver back before giving up.
+# Long enough to outlast a slow action in the other session (a 200-character
+# type at 100 WPM takes ~24s) so a handoff succeeds by waiting rather than
+# failing.
+acquire_timeout_seconds = 25.0

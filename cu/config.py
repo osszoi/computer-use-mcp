@@ -23,6 +23,10 @@ DEFAULTS = {
         "overview_long_edge": 1536,
         "max_long_edge": 1568,
     },
+    "driver": {
+        "idle_release_seconds": 3.0,
+        "acquire_timeout_seconds": 25.0,
+    },
     "guards": {
         "abort_quiet_seconds": 3.0,
         "hard_latch_after": 3,
@@ -38,6 +42,8 @@ DEFAULTS = {
 ENV_OVERRIDES = {
     "CU_WPM": ("typing", "wpm", float),
     "CU_JITTER": ("typing", "jitter", float),
+    "CU_IDLE_RELEASE": ("driver", "idle_release_seconds", float),
+    "CU_ACQUIRE_TIMEOUT": ("driver", "acquire_timeout_seconds", float),
 }
 
 _cache = None

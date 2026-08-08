@@ -21,9 +21,10 @@ from .capture import CaptureError, Capturer
 from .focus import FocusError, FocusPolicy, activate
 from .guard import AbortError, GuardError, Guards
 from .keyboard import Keyboard, KeyboardError
-from .keymap import KeymapError
+from .keymap import Keymap, KeymapError
+from .lease import DriverLease
 from .protocol import Protocol, log
-from .session import DriverSession
+from .x11 import X11
 
 NAME = "computer-use"
 VERSION = "0.1.0"
@@ -77,42 +78,67 @@ CLICKS = {
 
 
 class Handler:
+    """Looking is free; acting takes the driver.
+
+    Screenshots, zoom and window listing need no virtual devices, so several
+    Claude Code sessions can watch the same screen at once. Only input takes the
+    machine-wide driver lease, and it is handed back when idle so another
+    session can pick it up without anyone killing a process.
+    """
+
     def __init__(self):
-        self.session = None
         self.capturer = None
-        self.keyboard = None
+        self.x11 = None
         self.policy = None
         self.guards = None
+        self.lease = None
+        self._keymap = None
 
     # --- lazy start, so tools/list works even if X is unavailable ---
 
-    def _ensure(self):
-        if self.session is not None:
+    def _ensure_view(self):
+        """Everything needed to look at the screen. No uinput, no lock."""
+        if self.capturer is not None:
             return
+        self.x11 = X11()
+        width, height = self.x11.screen_size()
+        self.capturer = Capturer(screen_size=(width, height))
+        self.capturer.assert_geometry()
         self.policy = FocusPolicy()
-        session = DriverSession(policy=self.policy)
-        session.start()
         self.guards = Guards()
         self.guards.__enter__()
-        session.attach_guards(self.guards)
-        self.capturer = Capturer(screen_size=(session.width, session.height))
-        self.capturer.assert_geometry()
-        try:
-            self.keyboard = Keyboard(session)
-        except KeymapError as exc:
-            log(f"keyboard unavailable: {exc}")
-            self.keyboard = None
-        self.session = session
-        log(f"driver ready: {session.width}x{session.height}, "
-            f"pointer {session.pointer.evdev_path}")
+        self.lease = DriverLease(
+            policy=self.policy, guards=self.guards, on_acquire=self._on_acquire
+        ).start_watchdog()
+        log(f"view ready: {width}x{height}; driver acquired on demand")
+
+    def _on_acquire(self, session):
+        log(f"driver acquired: pointer {session.pointer.evdev_path}")
+
+    @property
+    def width(self):
+        return self.capturer.width
+
+    @property
+    def height(self):
+        return self.capturer.height
+
+    def _keyboard_for(self, session):
+        """A Keyboard bound to the current lease, reusing the compiled keymap."""
+        if self._keymap is None:
+            self._keymap = Keymap()
+        return Keyboard(session, keymap=self._keymap)
 
     def shutdown(self):
+        if self.lease is not None:
+            self.lease.shutdown()
+            self.lease = None
         if self.guards is not None:
             self.guards.__exit__(None, None, None)
             self.guards = None
-        if self.session is not None:
-            self.session.stop()
-            self.session = None
+        if self.x11 is not None:
+            self.x11.close()
+            self.x11 = None
 
     # --- tool declarations ---
 
@@ -211,7 +237,7 @@ class Handler:
         if extra:
             bits.append(extra)
         try:
-            bits.append(f"cursor={self.session.cursor()}")
+            bits.append(f"cursor={self.x11.query_pointer()}")
         except Exception:
             pass
         try:
@@ -257,31 +283,31 @@ class Handler:
 
     def _desktop_state(self, args):
         what = args.get("what", "windows")
+        self._ensure_view()
         if what == "status":
-            self._ensure()
-            lines = [f"{k}: {v}" for k, v in self.guards.status().items()]
+            state = dict(self.guards.status())
+            state["driver_lease"] = self.lease.status()
+            lines = [f"{k}: {v}" for k, v in state.items()]
             return [self._text("\n".join(lines))]
-        self._ensure()
         if what == "cursor":
-            return [self._text(f"cursor={self.session.cursor()}")]
+            return [self._text(f"cursor={self.x11.query_pointer()}")]
         if what == "screen":
             return [self._text(
-                f"screen {self.session.width}x{self.session.height}\n"
+                f"screen {self.width}x{self.height}\n"
                 f"work area {windows.work_area()}\n"
                 f"monitors {windows.monitors()}\n"
                 f"current desktop {windows.current_desktop()}"
             )]
-        return [self._text(windows.describe(self.session.width, self.session.height))]
+        return [self._text(windows.describe(self.width, self.height))]
 
     def _computer(self, args):
         action = args.get("action")
         if action not in ACTIONS:
             raise ValueError(f"action must be one of {ACTIONS}")
-        self._ensure()
+        self._ensure_view()
 
         frame_id = args.get("frame")
         coord = args.get("coordinate")
-        s = self.session
 
         if action == "resume":
             self.guards.latch.resume()
@@ -289,7 +315,7 @@ class Handler:
                                + self._context())]
 
         if action == "cursor_position":
-            return [self._text(f"cursor={s.cursor()}")]
+            return [self._text(f"cursor={self.x11.query_pointer()}")]
 
         if action == "wait":
             duration = min(float(args.get("duration", 1.0)), 10.0)
@@ -337,19 +363,21 @@ class Handler:
                 f"{'focused' if ok else 'could not focus'} 0x{target:x}\n{self._context()}"
             )]
 
-        # everything below produces input
+        # Everything below produces input, so it needs the driver. The lease is
+        # taken here and handed back when idle, which is what lets another
+        # Claude Code session use the desktop without this one exiting.
         self.guards.before_action(action)
         pre = self._pre_frame()
-
         allow_own = bool(args.get("allow_own_window"))
-        if allow_own:
-            log(f"OVERRIDE: {action} allowed against our own window")
-            with self.session.unguarded("allow_own_window"):
-                return self._perform(action, args, frame_id, coord, pre, allow_own)
-        return self._perform(action, args, frame_id, coord, pre, allow_own)
 
-    def _perform(self, action, args, frame_id, coord, pre, allow_own=False):
-        s = self.session
+        with self.lease.use() as s:
+            if allow_own:
+                log(f"OVERRIDE: {action} allowed against our own window")
+                with s.unguarded("allow_own_window"):
+                    return self._perform(s, action, args, frame_id, coord, pre, allow_own)
+            return self._perform(s, action, args, frame_id, coord, pre, allow_own)
+
+    def _perform(self, s, action, args, frame_id, coord, pre, allow_own=False):
 
         if action == "mouse_move":
             x, y = self._resolve(coord, frame_id)
@@ -410,10 +438,8 @@ class Handler:
             text = args.get("text")
             if not text:
                 raise ValueError("type needs text")
-            if self.keyboard is None:
-                raise KeyboardError("the keyboard layer failed to initialise")
             self.guards.secrets.check(text)
-            stats = self.keyboard.type_text(text, wpm=args.get("wpm"))
+            stats = self._keyboard_for(s).type_text(text, wpm=args.get("wpm"))
             self._audit(action, {"chars": len(text), "wpm": stats.get("wpm"),
                                  "override": allow_own}, pre)
             return [self._text(
@@ -425,18 +451,14 @@ class Handler:
             combo = args.get("text")
             if not combo:
                 raise ValueError("key needs text, e.g. 'ctrl+s' or 'Return'")
-            if self.keyboard is None:
-                raise KeyboardError("the keyboard layer failed to initialise")
-            info = self.keyboard.key(combo, repeat=int(args.get("repeat", 1)))
+            self._keyboard_for(s).key(combo, repeat=int(args.get("repeat", 1)))
             self._audit(action, {"combo": combo, "override": allow_own}, pre)
             return [self._text(f"pressed {combo}\n{self._context()}")]
 
         if action == "hold_key":
             combo = args.get("text")
             duration = float(args.get("duration", 0.2))
-            if self.keyboard is None:
-                raise KeyboardError("the keyboard layer failed to initialise")
-            self.keyboard.hold(combo, duration)
+            self._keyboard_for(s).hold(combo, duration)
             self._audit(action, {"key": combo, "duration": duration}, pre)
             return [self._text(f"held {combo} for {duration}s\n{self._context()}")]
 
