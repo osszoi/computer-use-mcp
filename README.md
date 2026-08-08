@@ -311,6 +311,16 @@ live binding belonging to another tool is never clobbered, and X needs ~30ms to
 process the `MappingNotify` before the tap — without that wait the first
 character of a Unicode run is silently dropped.
 
+**Modifiers work on pointer actions.** `modifiers: "ctrl"` or `"ctrl+shift"` on
+any click, on `left_click_drag` and on `scroll` — so ctrl+click, shift+click and
+ctrl+scroll-to-zoom all work. The modifier is held on the keyboard device while
+the pointer acts, which is what a hand does, with a 20ms settle so X sees it
+before the button event arrives. Release happens in a `finally` routed through
+the abort latch's unwinding path: an exception or a mid-action abort cannot
+strand ctrl in the down state, which would silently change the meaning of every
+later keystroke. A keyboard-only chord stays `action="key"` with
+`text="ctrl+s"`.
+
 **Your hands are checked first.** Every burst is preceded by an `EVIOCGKEY`
 sweep of the real keyboards. If a modifier is physically held the burst is
 refused, because the corruption cannot be undone from here: the kernel drops a

@@ -11,11 +11,20 @@ lifetime ("Enabling spurious button debouncing" is one-way), so the failure
 mode is verified by staying clear of it, not by reproducing it.
 """
 
+import fcntl
+import os
 import re
 import subprocess
 import sys
 import time
 
+from .keyboard import (
+    EVIOCGKEY_96,
+    KEY_BITMAP_BYTES,
+    Keyboard,
+    KeyboardError,
+    test_wpm,
+)
 from .proof import Capture, parse
 from .session import BUTTON_GAP, DriverSession, SCROLL_DETENT
 
@@ -26,6 +35,20 @@ RED = "\033[31m"
 RESET = "\033[0m"
 
 BTN_CODES = {"left": 272, "right": 273, "middle": 274}
+LEFTCTRL = 29
+
+
+def kernel_key_state(evdev_path, code):
+    """The kernel's own view of whether a key is held on that device."""
+    fd = os.open(evdev_path, os.O_RDONLY | os.O_NONBLOCK)
+    try:
+        buf = bytearray(KEY_BITMAP_BYTES)
+        fcntl.ioctl(fd, EVIOCGKEY_96, buf)
+        return bool(buf[code // 8] & (1 << (code % 8)))
+    finally:
+        os.close(fd)
+
+
 BUTTON_RE = re.compile(r"(BTN_\w+)\s+\((\d+)\)\s+(pressed|released)")
 SCROLL_RE = re.compile(r"(vert|horiz)\s+(-?[\d.]+)")
 
@@ -237,6 +260,35 @@ def run():
                 drag_seq = kinds_in(drag_lines, node)
                 drag_btns = buttons_in(drag_lines, node)
 
+                # --- modifiers on a pointer action (ctrl+click) ---
+                kb = Keyboard(session, wpm=test_wpm())
+                kbd_node = session.keyboard.evdev_path
+                ctrl_before = kernel_key_state(kbd_node, LEFTCTRL)
+                mark = cap.mark()
+                with kb.holding("ctrl"):
+                    ctrl_during = kernel_key_state(kbd_node, LEFTCTRL)
+                    session.click("left", x=cx, y=cy)
+                ctrl_after = kernel_key_state(kbd_node, LEFTCTRL)
+                time.sleep(0.3)
+                mod_lines = cap.since(mark)
+                mod_btns = buttons_in(mod_lines, node)
+
+                bad_mod = None
+                try:
+                    with kb.holding("nosuchmod"):
+                        pass
+                except KeyboardError as exc:
+                    bad_mod = str(exc)
+                ctrl_after_bad = kernel_key_state(kbd_node, LEFTCTRL)
+
+                stuck_after_error = None
+                try:
+                    with kb.holding("ctrl"):
+                        raise RuntimeError("simulated failure mid-action")
+                except RuntimeError:
+                    stuck_after_error = kernel_key_state(kbd_node, LEFTCTRL)
+                kb.close()
+
         print()
         check(
             "single left click -> one press + one release",
@@ -296,6 +348,31 @@ def run():
             first = drag_seq.index("POINTER_BUTTON")
             last = len(drag_seq) - 1 - drag_seq[::-1].index("POINTER_BUTTON")
             between = sum(1 for k in drag_seq[first:last] if k.startswith("POINTER_MOTION"))
+        check(
+            "ctrl is actually held while the click happens",
+            (not ctrl_before) and ctrl_during,
+            f"EVIOCGKEY on our keyboard node: before={ctrl_before} during={ctrl_during}",
+        )
+        check(
+            "ctrl is released after the action",
+            not ctrl_after,
+            "a stranded ctrl would silently change every later keystroke",
+        )
+        check(
+            "the click still reaches libinput with the modifier held",
+            len(mod_btns) == 2 and mod_btns[0][2] == "pressed",
+            f"{mod_btns}",
+        )
+        check(
+            "an unknown modifier is rejected and holds nothing",
+            bad_mod is not None and not ctrl_after_bad,
+            (bad_mod or "")[:90],
+        )
+        check(
+            "a failure mid-action still releases the modifier",
+            stuck_after_error is False,
+            "released in a finally, so an exception cannot strand it down",
+        )
         check(
             "drag: press, travel, release in order",
             released_last and between >= 15,

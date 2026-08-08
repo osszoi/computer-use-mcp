@@ -23,6 +23,7 @@ import random
 import re
 import subprocess
 import time
+from contextlib import contextmanager
 
 from . import _uapi as u
 from . import config
@@ -93,6 +94,10 @@ def interval_to_wpm(interval):
 # character is silently dropped. Measured: the first character of a Unicode run
 # went missing without this.
 REMAP_SETTLE = 0.03
+
+# A modifier must reach X before the button event it is meant to qualify,
+# or the app sees a plain click.
+MODIFIER_SETTLE = 0.02
 
 
 class KeyboardError(RuntimeError):
@@ -335,6 +340,57 @@ class Keyboard:
         self.session.keyboard.emit_batches(batches)
         return {"combo": combo, "evdev": evdev, "modifiers": sorted(all_mods),
                 "repeat": repeat}
+
+    def resolve_modifiers(self, modifiers):
+        """'ctrl+shift' or ['ctrl','shift'] -> the evdev codes to hold."""
+        if not modifiers:
+            return []
+        if isinstance(modifiers, str):
+            names = [p for p in re.split(r"[+\s,]+", modifiers) if p]
+        else:
+            names = list(modifiers)
+        codes = []
+        for name in names:
+            mod = CHORD_MODIFIERS.get(name.lower())
+            if mod is None:
+                raise KeyboardError(
+                    f"{name!r} is not a modifier. Use ctrl, shift, alt or super."
+                )
+            code = self.km.modifier_keys.get(mod)
+            if code is None:
+                raise KeyboardError(
+                    f"{name!r} does not map to a real key on this layout"
+                )
+            if code not in codes:
+                codes.append(code)
+        return codes
+
+    @contextmanager
+    def holding(self, modifiers, gate=True):
+        """Hold modifiers around another action, e.g. ctrl+click or shift+scroll.
+
+        The modifier lives on the keyboard device while the pointer acts, which
+        is what a hand does. Release goes through the abort latch's unwinding
+        path so a mid-action abort cannot strand ctrl in the down state -- that
+        would silently change the meaning of everything the user typed next.
+        """
+        codes = self.resolve_modifiers(modifiers)
+        if not codes:
+            yield []
+            return
+        if gate:
+            self.preflight()
+        dev = self.session.keyboard
+        dev.emit_batches([[(u.EV_KEY, c, 1)] for c in codes])
+        dev.held.update(codes)
+        try:
+            # Let X see the modifier before the button event arrives.
+            time.sleep(MODIFIER_SETTLE)
+            yield codes
+        finally:
+            with self.session._unwinding():
+                dev.emit_batches([[(u.EV_KEY, c, 0)] for c in reversed(codes)])
+            dev.held.difference_update(codes)
 
     def hold(self, name, duration):
         if duration > MAX_HOLD:

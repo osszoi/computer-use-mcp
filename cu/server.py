@@ -47,6 +47,10 @@ mean raw screen coordinates.
 Put the cursor tip on the CENTRE of the target. Prefer keyboard shortcuts over
 mouse for menus, dropdowns and scrollbars -- they are far more reliable.
 
+MODIFIERS. Pass `modifiers` to qualify a pointer action: ctrl+click, shift+click,
+ctrl+scroll to zoom. It works on every click, on left_click_drag and on scroll.
+A keyboard-only chord is action="key" with text="ctrl+s".
+
 Input is injected as a real kernel input device, so it goes wherever focus is.
 Typing into the wrong window is the main hazard; use desktop_state and
 focus_window first. The user can abort anything by touching their own mouse."""
@@ -181,6 +185,13 @@ class Handler:
                         "scroll_amount": {"type": "integer",
                                           "description": "wheel detents (default 3)"},
                         "repeat": {"type": "integer", "description": "repeat a key"},
+                        "modifiers": {
+                            "type": "string",
+                            "description": "modifiers to hold during a click, drag or "
+                                           "scroll, e.g. 'ctrl', 'shift', 'ctrl+shift'. "
+                                           "For a keyboard chord use action='key' with "
+                                           "text='ctrl+s' instead.",
+                        },
                         "duration": {"type": "number",
                                      "description": "seconds, for wait and hold_key"},
                         "wpm": {"type": "number",
@@ -388,14 +399,17 @@ class Handler:
         if action in CLICKS:
             button, count = CLICKS[action]
             point = self._resolve(coord, frame_id)
-            if point:
-                s.click(button, count=count, x=point[0], y=point[1])
-            else:
-                s.click(button, count=count)
+            mods = args.get("modifiers")
+            with self._keyboard_for(s).holding(mods):
+                if point:
+                    s.click(button, count=count, x=point[0], y=point[1])
+                else:
+                    s.click(button, count=count)
             self._audit(action, {"screen": list(point) if point else None,
-                                 "override": allow_own}, pre)
+                                 "modifiers": mods, "override": allow_own}, pre)
+            label = f"{mods}+{action}" if mods else action
             return [self._text(
-                f"{action} at {point or s.cursor()}\n{self._context()}")]
+                f"{label} at {point or s.cursor()}\n{self._context()}")]
 
         if action == "left_mouse_down":
             point = self._resolve(coord, frame_id)
@@ -415,9 +429,13 @@ class Handler:
             end = self._resolve(coord, frame_id)
             if not start or not end:
                 raise ValueError("left_click_drag needs start_coordinate and coordinate")
-            s.drag(start[0], start[1], end[0], end[1])
-            self._audit(action, {"from": list(start), "to": list(end)}, pre)
-            return [self._text(f"dragged {start} -> {end}\n{self._context()}")]
+            mods = args.get("modifiers")
+            with self._keyboard_for(s).holding(mods):
+                s.drag(start[0], start[1], end[0], end[1])
+            self._audit(action, {"from": list(start), "to": list(end),
+                                 "modifiers": mods}, pre)
+            label = f"{mods}+drag" if mods else "dragged"
+            return [self._text(f"{label} {start} -> {end}\n{self._context()}")]
 
         if action == "scroll":
             direction = args.get("scroll_direction")
@@ -425,13 +443,17 @@ class Handler:
                 raise ValueError("scroll needs scroll_direction")
             amount = int(args.get("scroll_amount", 3))
             point = self._resolve(coord, frame_id)
-            if point:
-                s.scroll(direction, amount, x=point[0], y=point[1])
-            else:
-                s.scroll(direction, amount)
-            self._audit(action, {"direction": direction, "detents": amount}, pre)
+            mods = args.get("modifiers")
+            with self._keyboard_for(s).holding(mods):
+                if point:
+                    s.scroll(direction, amount, x=point[0], y=point[1])
+                else:
+                    s.scroll(direction, amount)
+            self._audit(action, {"direction": direction, "detents": amount,
+                                 "modifiers": mods}, pre)
+            label = f"{mods}+scroll" if mods else "scrolled"
             return [self._text(
-                f"scrolled {direction} {amount} detents at {point or s.cursor()}"
+                f"{label} {direction} {amount} detents at {point or s.cursor()}"
                 f"\n{self._context()}")]
 
         if action == "type":
