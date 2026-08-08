@@ -1,0 +1,9 @@
+# Grant the active seat user access to /dev/uinput via a systemd-logind uaccess ACL.
+#
+# Without this, non-root access on Ubuntu 24.04 depends entirely on line 5 of
+# /usr/lib/udev/rules.d/60-steam-input.rules, shipped by the steam-devices
+# package. Removing or updating Steam would break the driver with an opaque
+# EACCES. Stock systemd's 70-uaccess.rules does not tag uinput.
+#
+# Rules in /etc override those in /usr/lib, and this is idempotent with Steam's.
+KERNEL=="uinput", SUBSYSTEM=="misc", TAG+="uaccess", OPTIONS+="static_node=uinput"

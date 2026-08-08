@@ -1,0 +1,72 @@
+# computer-use settings.
+#
+# Precedence: explicit argument > environment variable > this file > built-in default.
+# Point CU_CONFIG at another path to use a different file.
+# Check what is actually in effect with:  python3 -m cu.settings
+
+[typing]
+
+# How fast Claude types, in words per minute.
+#
+# Uses the standard typing-test definition: 5 characters = 1 word, spaces
+# included. So take your score from an online typing test and put it here and
+# Claude will type at your speed.
+#
+#   python3 -m cu.typespeed --table     reference table of WPM -> ms per character
+#   python3 -m cu.typespeed 65          type a sample at 65 WPM and check the result
+#
+# 40 is an average adult, 65-75 a developer who types all day, 90-120 fast.
+# Higher is quicker but looks less human; the driver stays byte-exact either way.
+# Environment override: CU_WPM
+wpm = 100
+
+# Randomise each keystroke interval by +/- this fraction, so the rhythm is not
+# perfectly metronomic. 0.0 is exact pacing; 0.25 varies each gap by up to 25%.
+# Average speed is unchanged either way.
+# Environment override: CU_JITTER
+jitter = 0.0
+
+# Speed used by this project's own test suites. They only need to prove the
+# characters arrive, not that the rhythm looks human, so they run flat out.
+test_wpm = 500
+
+
+[guards]
+
+# TOUCH TO ABORT.
+# Any input from your real keyboard or mouse aborts whatever is in flight,
+# checked between emitted events so a drag stops mid-motion and typing stops
+# mid-word. It then stays blocked until you have been still for this long --
+# so if you are actively taking control it keeps refusing, and an accidental
+# brush clears itself.
+abort_quiet_seconds = 3.0
+
+# After this many aborts that were never explicitly resumed, stop auto-clearing
+# and require a deliberate resume. Stops a runaway from simply being waited out.
+hard_latch_after = 3
+
+# RATE CAPS.
+# A ceiling on how fast actions can be issued. Generous enough for real work
+# (a form fill is well under this) but low enough that a loop hits it quickly.
+actions_per_minute = 240
+
+# Refuse to keep acting without looking. Forces a screenshot between bursts,
+# which the model otherwise skips by assuming its last action worked.
+max_actions_without_capture = 25
+
+# SECRET SCANNING at the text-typing choke point.
+# Remove a name from this list if it keeps firing on something legitimate.
+# "long_base64" and "long_hex" are available but off by default -- they match
+# git SHAs, checksums and ordinary blobs.
+secret_patterns = [
+    "anthropic_key", "openai_key", "github_token", "github_pat",
+    "aws_access_key", "google_api_key", "slack_token", "stripe_live_key",
+    "private_key_pem", "jwt",
+]
+
+# AUDIT LOG at ~/.local/state/computer-use (directory mode 0700).
+# Frames are UNREDACTED screen contents by your explicit choice, so these caps
+# are a security control rather than housekeeping. 500 frames is roughly 60 MB.
+audit_capture_frames = true
+audit_max_frames = 500
+audit_max_age_days = 7

@@ -1,0 +1,19 @@
+[project]
+name = "computer-use"
+version = "0.1.0"
+description = "Driver-level desktop control for Claude Code, over MCP"
+requires-python = ">=3.11"
+
+# The driver layer is deliberately stdlib-only: os.open + fcntl.ioctl +
+# struct.pack against /dev/uinput, plus ctypes for libX11. Nothing to compile,
+# nothing to pin. MCP dependencies arrive with the server in S7.
+dependencies = []
+
+[project.optional-dependencies]
+server = ["mcp>=1.2"]
+
+[project.scripts]
+cu-proof = "cu.proof:main"
+
+[tool.setuptools.packages.find]
+include = ["cu*"]
