@@ -52,9 +52,28 @@ class TestDenial(unittest.TestCase):
         # deny half the desktop.
         self.assertFalse(self.policy._is_own(None, 0x1234))
 
-    def test_no_focused_window_is_refused(self):
+    def test_no_focused_window_is_denied(self):
+        # inspect(None) is the "nothing has focus" path. check(wid=None) is a
+        # different question -- it means "look up the live active window" -- so
+        # asserting on it here only passed by accident, whenever the terminal
+        # running the tests happened to be focused.
+        denied, reason, _ = self.policy.inspect(None)
+        self.assertTrue(denied)
+        self.assertIn("no window", reason)
+
+    def test_check_refuses_an_explicitly_denied_window(self):
+        p = FocusPolicy(extra_wids=[0xDEAD])
         with self.assertRaises(FocusError):
-            self.policy.check(wid=None)
+            p.check(wid=0xDEAD)
+
+    def test_check_allows_an_unrelated_window(self):
+        # Must not depend on which window happens to be focused while the tests
+        # run: pass the id explicitly.
+        p = FocusPolicy()
+        p._cache[0xBEEF] = {"pid": None, "wm_class": "somebody-else", "title": "x"}
+        p._cache_at = float("inf")
+        wid, _ = p.check(wid=0xBEEF)
+        self.assertEqual(wid, 0xBEEF)
 
 
 class TestKeyboardAndPointerAreSeparateGates(unittest.TestCase):
