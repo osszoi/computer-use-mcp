@@ -17,8 +17,8 @@ from . import _uapi as u
 from .device import UinputDevice, UinputError
 from .x11 import X11
 
-POINTER_NAME = "claude-computer-use pointer"
-KEYBOARD_NAME = "claude-computer-use keyboard"
+POINTER_NAME = "Logitech M720 Triathlon"
+KEYBOARD_NAME = "Keychron K10 Max"
 
 VENDOR = 0xC1A0
 PRODUCT_POINTER = 0xC0D1
