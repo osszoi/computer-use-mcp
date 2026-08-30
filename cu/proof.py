@@ -1,23 +1,25 @@
 """python3 -m cu.proof
 
-Demonstrates that input is injected at the kernel, not at the X server.
+Demonstrates that input is injected at the kernel, not at the display server.
 
-The asymmetry is structural: XTEST injects inside the X server, downstream of
-libinput, so XTEST motion can never appear in libinput's event stream. Ours
-enters at the kernel and traverses kernel -> libinput -> X -> app.
+The asymmetry is structural. XTEST injects inside the X server, and a Hyprland
+`movecursor` dispatch warps the pointer inside the compositor -- both downstream
+of libinput, so neither can ever appear in libinput's event stream. Ours enters
+at the kernel and traverses kernel -> libinput -> display server -> app.
 
 Doubles as the permissions regression test for the day the /dev/uinput ACL
 disappears.
 """
 
 import re
+import shutil
 import subprocess
 import sys
 import threading
 import time
 
+from . import backend as _backend
 from .device import UinputError
-from .session import DriverSession, POINTER_NAME
 
 N_MOVES = 12
 XTEST_POINTER = "Virtual core XTEST pointer"
@@ -38,6 +40,11 @@ class Capture:
         self._thread = None
 
     def __enter__(self):
+        if shutil.which("libinput") is None:
+            raise RuntimeError(
+                "`libinput debug-events` is not installed (package libinput-tools on "
+                "Arch, libinput-tools on Ubuntu)"
+            )
         self.proc = subprocess.Popen(
             ["libinput", "debug-events"],
             stdout=subprocess.PIPE,
@@ -97,7 +104,7 @@ def device_nodes(lines):
     return found
 
 
-def props(device_name):
+def xinput_props(device_name):
     try:
         out = subprocess.run(
             ["xinput", "list-props", device_name],
@@ -110,7 +117,18 @@ def props(device_name):
     return out.stdout if out.returncode == 0 else ""
 
 
+def synthetic_nudge(backend, session, dx):
+    """Move the cursor the way a display-server-level injector would."""
+    if backend.name == "x11":
+        subprocess.run(["xdotool", "mousemove_relative", "--", str(dx), "0"], check=False)
+    else:
+        x, y = session.cursor()
+        backend.warp_cursor(x + dx, y)
+
+
 def run():
+    from .session import DriverSession
+
     results = []
 
     def check(name, ok, detail=""):
@@ -125,11 +143,14 @@ def run():
 
     session = DriverSession()
     session.start()
+    backend = session.backend
     node = session.pointer.evdev_path.rsplit("/", 1)[-1]
+    injector = "xdotool/XTEST" if backend.name == "x11" else "compositor warp (hl.dsp.cursor.move)"
 
-    print(f"{DIM}  pointer  {session.pointer.name}{RESET}")
+    print(f"{DIM}  backend  {backend.name}{RESET}")
+    print(f"{DIM}  pointer  {session.pointer.name}  (shown as {session.pointer.shown_name!r}){RESET}")
     print(f"{DIM}           {session.pointer.evdev_path}  (sysfs {session.pointer.sysname}){RESET}")
-    print(f"{DIM}  keyboard {session.keyboard.name}{RESET}")
+    print(f"{DIM}  keyboard {session.keyboard.name}  (shown as {session.keyboard.shown_name!r}){RESET}")
     print(f"{DIM}           {session.keyboard.evdev_path}  (sysfs {session.keyboard.sysname}){RESET}")
     print(f"{DIM}  screen   {session.width}x{session.height}{RESET}\n")
 
@@ -139,20 +160,20 @@ def run():
             time.sleep(1.0)
 
             # Your real mouse also emits POINTER_MOTION. Enumerate the hardware
-            # up front so a hand on the desk cannot be mistaken for XTEST.
+            # up front so a hand on the desk cannot be mistaken for the injector.
             nodes = device_nodes(cap.lines)
             hardware = {d for d in nodes if d != node}
 
-            print(f"{BOLD}  Phase A — XTEST via xdotool{RESET}")
+            print(f"{BOLD}  Phase A — {injector}{RESET}")
             mark = cap.mark()
-            xtest_moved = 0
+            synthetic_moved = 0
             for _ in range(N_MOVES // 2):
                 before = session.cursor()
-                subprocess.run(["xdotool", "mousemove_relative", "--", "4", "0"], check=False)
+                synthetic_nudge(backend, session, 4)
                 time.sleep(0.05)
                 if session.cursor() != before:
-                    xtest_moved += 1
-                subprocess.run(["xdotool", "mousemove_relative", "--", "-4", "0"], check=False)
+                    synthetic_moved += 1
+                synthetic_nudge(backend, session, -4)
                 time.sleep(0.05)
             time.sleep(0.5)
             phase_a = cap.since(mark)
@@ -169,7 +190,8 @@ def run():
             time.sleep(0.5)
             uinput_hits = motion_events(cap.since(mark), include=node)
 
-            added = [ln for ln in cap.lines if "DEVICE_ADDED" in ln and POINTER_NAME in ln]
+            added = [line for dev, kind, line in parse(cap.lines)
+                     if kind == "DEVICE_ADDED" and dev == node]
 
         print()
         if human_a:
@@ -178,14 +200,14 @@ def run():
                 f"during phase A -- excluded, they are real hardware){RESET}"
             )
         check(
-            f"xdotool/XTEST really does move the cursor ({xtest_moved}/{N_MOVES // 2})",
-            xtest_moved == N_MOVES // 2,
+            f"{injector} really does move the cursor ({synthetic_moved}/{N_MOVES // 2})",
+            synthetic_moved == N_MOVES // 2,
             "confirms phase A is a working injector, not a no-op",
         )
         check(
             f"...yet libinput never sees it ({len(ghost_hits)} events, want 0)",
             len(ghost_hits) == 0,
-            "XTEST injects inside the X server, downstream of libinput",
+            "it injects inside the display server, downstream of libinput",
         )
         check(
             f"our motion reaches libinput ({len(uinput_hits)} events, want {N_MOVES})",
@@ -196,37 +218,58 @@ def run():
         check(
             "libinput enumerates our device",
             bool(added),
-            added[0].strip() if added else "no DEVICE_ADDED line for our pointer",
+            added[0].strip() if added else f"no DEVICE_ADDED line for {node}",
         )
 
-        ours = props(POINTER_NAME)
-        theirs = props(XTEST_POINTER)
-        check(
-            "XTEST device self-identifies as synthetic",
-            "XTEST Device" in theirs,
-            "xinput list-props 'Virtual core XTEST pointer' contains 'XTEST Device'",
-        )
-        check(
-            "our device carries no XTEST marker",
-            "XTEST Device" not in ours and bool(ours),
-            "ours is a real slave device, not the X pseudo-device",
-        )
-        n_libinput = sum(1 for ln in ours.splitlines() if "libinput" in ln)
-        check(
-            f"our device is driven by the libinput X driver ({n_libinput} properties)",
-            n_libinput > 0,
-            "XTEST has none; a real evdev device has many",
-        )
-        check(
-            "our device has NO pointer acceleration",
-            "Accel Profile Enabled" not in ours,
-            "absolute devices bypass acceleration entirely -- this absence is the point",
-        )
-        check(
-            "our device exposes absolute axes",
-            "Coordinate Transformation Matrix" in ours,
-            "present on absolute pointers, absent on XTEST",
-        )
+        if backend.name == "x11":
+            ours = xinput_props(session.pointer.shown_name)
+            theirs = xinput_props(XTEST_POINTER)
+            check(
+                "XTEST device self-identifies as synthetic",
+                "XTEST Device" in theirs,
+                "xinput list-props 'Virtual core XTEST pointer' contains 'XTEST Device'",
+            )
+            check(
+                "our device carries no XTEST marker",
+                "XTEST Device" not in ours and bool(ours),
+                "ours is a real slave device, not the X pseudo-device",
+            )
+            n_libinput = sum(1 for ln in ours.splitlines() if "libinput" in ln)
+            check(
+                f"our device is driven by the libinput X driver ({n_libinput} properties)",
+                n_libinput > 0,
+                "XTEST has none; a real evdev device has many",
+            )
+            check(
+                "our device has NO pointer acceleration",
+                "Accel Profile Enabled" not in ours,
+                "absolute devices bypass acceleration entirely -- this absence is the point",
+            )
+            check(
+                "our device exposes absolute axes",
+                "Coordinate Transformation Matrix" in ours,
+                "present on absolute pointers, absent on XTEST",
+            )
+        else:
+            shown = backend.input_device_names()
+            check(
+                "Hyprland enumerates our device as a mouse",
+                session.pointer.shown_name in shown,
+                f"hyprctl devices lists {session.pointer.shown_name!r}",
+            )
+            check(
+                "our device is distinct from the real one it is named after",
+                shown.count(session.pointer.shown_name) == 1
+                and backend.device_name_matches(session.pointer.name, session.pointer.shown_name),
+                "a numeric suffix is Hyprland's dedupe, so the real mouse keeps its own entry",
+            )
+            # The last of the alternating moves is -4, so that is where it should sit.
+            check(
+                "absolute motion lands pixel-exact with no acceleration",
+                session.cursor() == (base_x - 4, base_y),
+                f"after {N_MOVES} alternating +/-4px moves the cursor is at "
+                f"{session.cursor()}, want {base_x - 4},{base_y}",
+            )
 
         try:
             with open("/proc/bus/input/devices") as fh:
@@ -235,8 +278,8 @@ def run():
             blob = ""
         check(
             "our device is a real kernel input device",
-            POINTER_NAME in blob,
-            "listed in /proc/bus/input/devices alongside your Keychron and M720",
+            f"/devices/virtual/input/{session.pointer.sysname}" in blob,
+            "listed in /proc/bus/input/devices alongside your real keyboard and mouse",
         )
 
     finally:
@@ -263,7 +306,7 @@ def run():
 def main():
     try:
         return run()
-    except UinputError as exc:
+    except (UinputError, RuntimeError) as exc:
         print(f"\n{RED}driver error:{RESET} {exc}\n", file=sys.stderr)
         return 2
 

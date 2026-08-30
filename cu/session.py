@@ -8,19 +8,18 @@ import atexit
 import fcntl
 import os
 import signal
-import subprocess
 import time
 
 from contextlib import contextmanager
 
 from . import _uapi as u
-from .device import UinputDevice, UinputError
-from .x11 import X11
+from . import backend as _backend
+from .backend import BackendError
+from .device import VENDOR, UinputDevice, UinputError
 
 POINTER_NAME = "Logitech M720 Triathlon"
 KEYBOARD_NAME = "Keychron K10 Max"
 
-VENDOR = 0xC1A0
 PRODUCT_POINTER = 0xC0D1
 PRODUCT_KEYBOARD = 0xC0D2
 
@@ -75,7 +74,7 @@ class DriverSession:
     def __init__(self, policy=None):
         self.pointer = None
         self.keyboard = None
-        self.x11 = None
+        self.backend = None
         self.width = 0
         self.height = 0
         # A FocusPolicy, when attached, gates every action that produces input.
@@ -144,8 +143,12 @@ class DriverSession:
             return self
         self._acquire_lock(lock_timeout)
         try:
-            self.x11 = X11()
-            self.width, self.height = self.x11.screen_size()
+            try:
+                self.backend = _backend.get()
+                self.width, self.height = self.backend.screen_size()
+                before = self.backend.input_device_names()
+            except BackendError as exc:
+                raise UinputError(str(exc)) from exc
             if self.width > 32768 or self.height > 32768:
                 raise UinputError(
                     f"screen {self.width}x{self.height} exceeds the ABS code space; "
@@ -172,10 +175,7 @@ class DriverSession:
             self.keyboard.create()
 
             for dev in (self.pointer, self.keyboard):
-                if not dev.wait_until_bound_by_x(bind_timeout):
-                    raise UinputError(
-                        f"{dev.name}: X never bound the device within {bind_timeout}s"
-                    )
+                dev.shown_name = self._wait_bound(dev, before, bind_timeout)
 
             self.neutralize_pointer_config()
             self._install_handlers()
@@ -184,6 +184,33 @@ class DriverSession:
             self.stop()
             raise
         return self
+
+    def _wait_bound(self, dev, before, timeout):
+        """The devnode exists ~0.5ms after create, but the display server binds
+        the device at 46-70ms, and injecting before that loses events silently.
+
+        Counted rather than looked up by name: the user's real mouse may carry
+        the very same name, so only a *new* entry proves we are the one bound.
+        """
+        deadline = time.monotonic() + timeout
+        while True:
+            try:
+                now = self.backend.input_device_names()
+            except BackendError:
+                now = []
+            fresh = [
+                n for n in now
+                if self.backend.device_name_matches(dev.name, n)
+                and now.count(n) > before.count(n)
+            ]
+            if fresh:
+                return fresh[0]
+            if time.monotonic() >= deadline:
+                raise UinputError(
+                    f"{dev.name}: {self.backend.name} never bound the device within "
+                    f"{timeout}s"
+                )
+            time.sleep(0.005)
 
     def _acquire_lock(self, timeout=0.0):
         """Take the machine-wide driver lock, optionally waiting for it.
@@ -235,9 +262,6 @@ class DriverSession:
             if dev is not None:
                 dev.destroy()
         self.pointer = self.keyboard = None
-        if self.x11 is not None:
-            self.x11.close()
-            self.x11 = None
         if self._lock_fd is not None:
             try:
                 fcntl.flock(self._lock_fd, fcntl.LOCK_UN)
@@ -283,44 +307,33 @@ class DriverSession:
         return x, y
 
     def move_to_verified(self, x, y, timeout=0.02, attempts=3):
-        """Move, then confirm with XQueryPointer before reporting success."""
+        """Move, then confirm with the display server before reporting success."""
         want = None
         for attempt in range(attempts):
             want = self.move_to(x, y)
             deadline = time.monotonic() + timeout
             while time.monotonic() < deadline:
-                if self.x11.query_pointer() == want:
+                if self.backend.cursor() == want:
                     return want, attempt + 1
                 time.sleep(0.001)
         raise UinputError(f"pointer never reached {want} after {attempts} attempts")
 
     def cursor(self):
-        return self.x11.query_pointer()
+        return self.backend.cursor()
 
     # --- desktop hygiene ---
 
     def neutralize_pointer_config(self):
         """Pin left-handed and natural-scroll off on our device.
 
-        gnome-settings-daemon pushes the user's mouse preferences onto every new
-        pointer. Left-handed would swap BTN_LEFT and BTN_RIGHT, turning every
-        left_click into a context menu; natural scroll would invert every scroll.
-        Claude's "left click" is a semantic primary click, not a hand preference.
-        Looked up by name because property ids are not stable.
+        Desktops push the user's mouse preferences onto every pointer (GNOME
+        per device, Hyprland through its global input block). Left-handed would
+        swap BTN_LEFT and BTN_RIGHT, turning every left_click into a context
+        menu; natural scroll would invert every scroll. Claude's "left click"
+        is a semantic primary click, not a hand preference.
         """
-        applied = {}
-        for prop in ("libinput Left Handed Enabled", "libinput Natural Scrolling Enabled"):
-            try:
-                subprocess.run(
-                    ["xinput", "set-prop", POINTER_NAME, prop, "0"],
-                    capture_output=True,
-                    timeout=5,
-                    check=False,
-                )
-                applied[prop] = True
-            except (OSError, subprocess.SubprocessError):
-                applied[prop] = False
-        return applied
+        shown = self.pointer.shown_name or POINTER_NAME
+        return self.backend.pin_pointer_config(shown)
 
     # --- buttons ---
 

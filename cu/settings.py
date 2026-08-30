@@ -3,8 +3,10 @@
 Shows the settings in effect and where each one came from.
 """
 
+import os
 import sys
 
+from . import backend as _backend
 from . import config
 from .keyboard import CHARS_PER_WORD, wpm_to_interval
 
@@ -22,7 +24,13 @@ def main():
     exists = path.exists()
     print(f"  config file   {path}")
     print(f"                {GREEN + 'found' + RESET if exists else DIM + 'not present, using defaults' + RESET}")
-    print(f"{DIM}  precedence    argument > environment > config file > built-in{RESET}\n")
+    print(f"{DIM}  precedence    argument > environment > config file > built-in{RESET}")
+    try:
+        name = _backend.detect_name()
+        how = "CU_BACKEND" if os.environ.get("CU_BACKEND") else "detected from the environment"
+        print(f"  display       {name}  {DIM}{how}{RESET}\n")
+    except _backend.BackendError as exc:
+        print(f"  display       {DIM}unsupported: {exc}{RESET}\n")
 
     for section in sorted(loaded):
         print(f"  {BOLD}[{section}]{RESET}")

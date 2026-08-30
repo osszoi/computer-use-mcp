@@ -41,7 +41,7 @@ class Sweeper:
         deadline = time.perf_counter() + self.budget
         got = None
         while time.perf_counter() < deadline:
-            got = self.s.x11.query_pointer()
+            got = self.s.cursor()
             if got == want:
                 return True, got
             time.sleep(0.0002)

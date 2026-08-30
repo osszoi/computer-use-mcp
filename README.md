@@ -69,18 +69,27 @@ xterm it spawns itself, verified through libinput's event stream.
 
 Everything the driver needs is stdlib. No compiler, no wheels, no venv.
 
-- Linux with `uinput` (built in on Ubuntu 24.04)
-- X11 session — Wayland support is a later backend behind the same interface
-- write access to `/dev/uinput` (see below)
-- `libX11.so.6`
-- `xinput` for device-bind detection; `libinput` for the proof
+- Linux with `uinput` (built in on Ubuntu 24.04; a module on Arch, loaded on demand)
+- python3 >= 3.11, `libxkbcommon`, `ffmpeg`
+- write access to `/dev/uinput` (see below); membership of the `input` group
+  for the touch-to-abort guard to read your real devices
+- **X11** (Ubuntu/GNOME on Xorg): `libX11.so.6`, `xinput`, `xdotool`, `xprop`,
+  `xwininfo`, `xmodmap`
+- **Hyprland** (Omarchy): `grim` for capture, `wl-clipboard` for the Unicode
+  fallback, nothing else — window state, cursor and keymap come over Hyprland's
+  own IPC socket
+- `libinput debug-events` (`libinput-tools`) and `xterm` for the self-tests only
+
+Any other Wayland compositor is refused at startup rather than half-served
+through XWayland, where native windows are invisible and focus reads as `0x0`.
 
 ## Setup
 
-`/dev/uinput` needs to be writable by your user. On Ubuntu 24.04 that ACL is
-granted by a udev `uaccess` tag — and by default the *only* rule providing it
-ships with the `steam-devices` package. Install our own so the driver does not
-silently depend on Steam staying installed:
+`/dev/uinput` needs to be writable by your user. On both Ubuntu 24.04 and Arch
+that ACL is granted by a udev `uaccess` tag — and by default the *only* rule
+providing it ships with Steam (`steam-devices` / `60-steam-input.rules`).
+Install our own so the driver does not silently depend on Steam staying
+installed:
 
 ```sh
 sudo ./install/install-udev-rule.sh
@@ -92,6 +101,58 @@ Verify:
 getfacl -p /dev/uinput | grep '^user:'
 #  user:<you>:rw-
 ```
+
+## Display servers
+
+The driver is a kernel device and does not care what is drawing the screen.
+Everything around it does — where the cursor is, what windows exist, what the
+keymap is, how to grab pixels — so that lives behind `cu/backend.py`, picked
+from the environment at startup: `HYPRLAND_INSTANCE_SIGNATURE` set → Hyprland,
+otherwise X11, `CU_BACKEND=x11|hyprland` to force. The same `session`, `focus`,
+`capture` and `keyboard` code runs on both; `python3 -m cu.settings`,
+`cu.proof` and `cu.keytest` print which one is in effect.
+
+| | X11 | Hyprland |
+|---|---|---|
+| cursor, screen | `libX11` via ctypes (25µs) | IPC socket (20µs; `hyprctl` would be 4ms) |
+| windows, focus | `xdotool`/`xprop`/`xwininfo`, EWMH | one `clients` JSON call; `hl.dsp.focus({ window = "address:…" })` |
+| capture | `ffmpeg x11grab` | `grim`, scaled through `ffmpeg` for the overview |
+| device bound? | `xinput list` | `devices` JSON |
+| keymap source | `_XKB_RULES_NAMES` on the root window | `getoption input:kb_*` — XWayland's root drops the options |
+| Unicode fallback | spare keycode + `xmodmap` | `wl-copy` + a real `ctrl+v` |
+| screen locked? | `org.gnome.ScreenSaver` | `LOCK` in a monitor's `solitaryBlockedBy` |
+| pref pinning | `xinput set-prop` | `hl.device({ name, natural_scroll = false, left_handed = false })` |
+
+**Absolute motion maps to the whole layout on Hyprland too.** Measured on a
+5120×1440 monitor: every one of the sweep's 11,764 probes landed on the exact
+pixel, with no acceleration, and the device is bound ~56ms after creation.
+Multi-monitor layouts are untested; the coordinate space is the bounding box of
+all outputs in logical pixels.
+
+**Hyprland names devices by slug and dedupes with a suffix.** `Logitech M720
+Triathlon` becomes `logitech-m720-triathlon`, and a second device with the same
+kernel name becomes `logitech-m720-triathlon-2`. Since our devices deliberately
+borrow real hardware names, nothing here identifies them by name: bind detection
+waits for a *new* matching entry, and the guards tell our nodes apart by vendor
+id `0xC1A0` in `/proc/bus/input/devices`.
+
+**Hyprland ≥ 0.56 dispatches are Lua.** `hyprctl dispatch focuswindow
+address:…` no longer parses; the argument is evaluated as `hl.dispatch(<text>)`.
+The backend sends the Lua form (`hl.dsp.focus({ window = "address:0x…" })`) and
+falls back to the classic string on older releases. An unknown window comes back
+as a *warning*, not `ok`, so anything but `ok` is treated as failure.
+
+**No z-order query exists on Hyprland.** `window_at` ranks fullscreen above
+floating above tiled (which never overlap), the special workspace above all,
+and breaks ties by focus recency. Windows on other workspaces are listed but
+marked not visible, exactly as on X.
+
+**Unicode on Wayland is a paste.** There is no per-client keycode table to
+borrow from, so a run of characters the layout cannot type goes to the
+clipboard and is pasted with a real `ctrl+v` on our keyboard device; the
+previous clipboard text is put back afterwards. Terminals want `ctrl+shift+v`
+and will not receive it — the ASCII path is unaffected. `cu.keytest` skips that
+one check on Hyprland for this reason.
 
 ## Design notes
 
@@ -135,7 +196,8 @@ accumulated distance crosses a hardcoded increment of 15, so sub-detent
 scrolling is invisible to apps that only handle those buttons.
 
 **Desktop preferences are pinned off on our device.** gnome-settings-daemon
-pushes the user's mouse settings onto every new pointer. Left-handed would swap
+pushes the user's mouse settings onto every new pointer, and Hyprland's global
+`input` block applies to every device. Left-handed would swap
 `BTN_LEFT`/`BTN_RIGHT` and turn every `left_click` into a context menu; natural
 scrolling would invert every scroll. Claude's "left click" is a semantic primary
 click, not a hand preference, so both are forced to 0 at startup.
@@ -211,7 +273,8 @@ redirect the remaining keystrokes somewhere else.
 Activation uses an EWMH `_NET_ACTIVE_WINDOW` client message — X protocol, not
 input injection — so `focus_window` does not weaken the driver-level guarantee.
 
-**Window geometry comes from `xwininfo` only.** Both `xdotool
+**Window geometry comes from `xwininfo` only** (X11; Hyprland reports `at`
+and `size` directly). Both `xdotool
 getwindowgeometry` and `wmctrl -lG` add a window's offset-within-frame to an
 already-absolute coordinate — measured here, they report `1812,700` where
 `xwininfo` correctly reports `1800,644` with a relative offset of `12,56`. The
@@ -304,7 +367,8 @@ batches lost 22 of 95 characters and 8-char batches lost 8, while
 one-character-per-write was byte-exact at every delay tried. Average rate was
 not the variable — burstiness was.
 
-**Unicode goes through a spare X keycode.** Characters the layout cannot
+**Unicode goes through a spare X keycode** (on X11; see *Display servers* for
+Wayland). Characters the layout cannot
 produce get a temporarily-bound spare keycode (`xmodmap -e "keycode 93 =
 U00E1"`), a tap, and a restore in a `finally`. The pool is read before use so a
 live binding belonging to another tool is never clobbered, and X needs ~30ms to

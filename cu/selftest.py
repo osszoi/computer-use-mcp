@@ -18,6 +18,8 @@ import subprocess
 import sys
 import time
 
+from . import backend as _backend
+from . import windows
 from .keyboard import (
     EVIOCGKEY_96,
     KEY_BITMAP_BYTES,
@@ -54,10 +56,17 @@ SCROLL_RE = re.compile(r"(vert|horiz)\s+(-?[\d.]+)")
 
 
 class Scratch:
-    """A disposable xterm to receive the test clicks."""
+    """A disposable xterm to receive the test clicks.
+
+    Runs under XWayland on Hyprland, where a tiling compositor ignores the
+    requested geometry -- so the window is floated and moved into place once it
+    appears. Its rect is always read back, never assumed.
+    """
 
     def __init__(self, x, y, cols=72, rows=18, bg="#101817", fg="#8fd6c8",
                  title="cu-selftest-scratch", body=None):
+        self.x = x
+        self.y = y
         self.geom = f"{cols}x{rows}+{x}+{y}"
         self.bg = bg
         self.fg = fg
@@ -70,11 +79,12 @@ class Scratch:
         self.proc = None
         self.wid = None
         self.rect = None
+        self._placed = False
 
-    # xterm reports a 10x17 placeholder before it is mapped, and `xdotool search`
-    # returns both the frame and the client window. Accepting either would send
-    # clicks to the screen corner, so demand a plausible, stable rectangle and
-    # fail rather than guess.
+    # xterm reports a 10x17 placeholder before it is mapped, and on X the frame
+    # window shows up next to the client. Accepting either would send clicks to
+    # the screen corner, so demand a plausible, stable rectangle and fail rather
+    # than guess.
     MIN_W = 200
     MIN_H = 100
 
@@ -86,6 +96,9 @@ class Scratch:
                 "-geometry", self.geom,
                 "-bg", self.bg, "-fg", self.fg,
                 "-b", "0",
+                # Arch's xterm sends ^H for BackSpace while the tty erase char is
+                # ^?; Debian's is patched to DEL already. Pin it so `cat` erases.
+                "-xrm", "*backarrowKey: false",
                 "-e", "bash", "-c", self.body,
             ],
             stdout=subprocess.DEVNULL,
@@ -96,6 +109,12 @@ class Scratch:
         while time.monotonic() < deadline:
             best = self._best_candidate()
             if best is not None:
+                if not self._placed:
+                    _backend.get().float_window(self.wid, self.x, self.y)
+                    self._placed = True
+                    stable = None
+                    time.sleep(0.2)
+                    continue
                 if stable is not None and best == stable:
                     self.rect = best
                     return self
@@ -107,41 +126,17 @@ class Scratch:
         )
 
     def _best_candidate(self):
-        ids = subprocess.run(
-            ["xdotool", "search", "--name", self.title],
-            capture_output=True, text=True,
-        ).stdout.split()
         best = None
-        for wid in ids:
-            rect = self._geometry(wid)
-            if rect is None:
+        for w in windows.list_windows(only_visible=False):
+            if w["title"] != self.title:
                 continue
-            if rect["w"] < self.MIN_W or rect["h"] < self.MIN_H:
+            x, y, ww, hh = w["rect"]
+            if ww < self.MIN_W or hh < self.MIN_H:
                 continue
-            if best is None or rect["w"] * rect["h"] < best["w"] * best["h"]:
-                best = rect
-                self.wid = wid
+            if best is None or ww * hh < best["w"] * best["h"]:
+                best = {"x": x, "y": y, "w": ww, "h": hh}
+                self.wid = w["id"]
         return best
-
-    @staticmethod
-    def _geometry(wid):
-        out = subprocess.run(
-            ["xwininfo", "-id", wid], capture_output=True, text=True
-        ).stdout
-        vals = {}
-        for key, name in (
-            ("Absolute upper-left X:", "x"),
-            ("Absolute upper-left Y:", "y"),
-            ("Width:", "w"),
-            ("Height:", "h"),
-        ):
-            for line in out.splitlines():
-                if key in line:
-                    try:
-                        vals[name] = int(line.split(":")[1].strip())
-                    except ValueError:
-                        return None
-        return vals if len(vals) == 4 else None
 
     def center(self):
         r = self.rect

@@ -12,7 +12,9 @@ leaving us to infer shift from column position.
 """
 
 import ctypes
-import subprocess
+
+from . import backend as _backend
+from .backend import BackendError
 
 # X keycode = evdev code + 8. Verified empirically: injecting evdev 42
 # (KEY_LEFTSHIFT) and querying X reports keycode 50.
@@ -80,29 +82,18 @@ class _RuleNames(ctypes.Structure):
 
 
 def live_rule_names():
-    """_XKB_RULES_NAMES off the root window: rules, model, layout, variant, options."""
+    """(rules, model, layout, variant, options) as the display server has them."""
     try:
-        out = subprocess.run(
-            ["xprop", "-root", "_XKB_RULES_NAMES"],
-            capture_output=True, text=True, timeout=5,
-        ).stdout
-    except (OSError, subprocess.SubprocessError):
+        return _backend.get().xkb_rule_names()
+    except BackendError:
         return None
-    if "=" not in out:
-        return None
-    import re
-
-    parts = re.findall(r'"([^"]*)"', out.split("=", 1)[1])
-    if len(parts) < 5:
-        parts += [""] * (5 - len(parts))
-    return tuple(parts[:5])
 
 
 class Keymap:
     def __init__(self, rule_names=None):
         self.rule_names = rule_names or live_rule_names()
         if not self.rule_names:
-            raise KeymapError("could not read _XKB_RULES_NAMES from the X root window")
+            raise KeymapError("could not read the XKB rule names from the display server")
 
         try:
             self.lib = ctypes.CDLL("libxkbcommon.so.0")

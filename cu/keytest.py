@@ -1,9 +1,9 @@
 """python3 -m cu.keytest
 
 Types into a scratch xterm running `cat > file` and compares the bytes that
-actually arrived. That routes every keystroke through X, the terminal and the
-shell, so it catches layout translation errors that inspecting our own event
-stream would not.
+actually arrived. That routes every keystroke through the display server, the
+terminal and the shell, so it catches layout translation errors that inspecting
+our own event stream would not.
 
 Never types into the Claude Code terminal: the focus gate from S4 makes that
 structural, and one of the checks below proves it.
@@ -15,12 +15,12 @@ import sys
 import tempfile
 import time
 
+from . import backend as _backend
 from .focus import FocusError, FocusPolicy, activate
 from .keyboard import (
     Keyboard,
     KeyboardError,
     held_physical_modifiers,
-    spare_keycodes,
     test_wpm,
 )
 from .selftest import Scratch
@@ -96,9 +96,13 @@ def run():
     session.start()
     kb = Keyboard(session, wpm=test_wpm())
 
-    print(f"{DIM}  layout {kb.km.rule_names[2]!r} options {kb.km.rule_names[4]!r}{RESET}")
+    backend = _backend.get()
+    spare = backend.spare_keycodes() if hasattr(backend, "spare_keycodes") else None
+    print(f"{DIM}  backend {backend.name}; layout {kb.km.rule_names[2]!r} "
+          f"options {kb.km.rule_names[4]!r}{RESET}")
     print(f"{DIM}  {len(kb.km.char_to_key)} chars, {len(kb.km.keysym_to_key)} keysyms, "
-          f"{len(spare_keycodes())} spare keycodes for Unicode{RESET}\n")
+          + (f"{len(spare)} spare keycodes for Unicode" if spare is not None
+             else "Unicode goes through the clipboard") + f"{RESET}\n")
 
     own = policy.own_windows(list_windows())
     home_wid = own[0]["id"] if own else None
@@ -146,18 +150,24 @@ def run():
         )
 
         # --- Unicode ---
-        with Sink(session, sx, sy) as sink:
-            stats = kb.type_text(UNICODE_SAMPLE)
-            kb.key("Return")
-            time.sleep(0.3)
-            kb.key("ctrl+d")
-            time.sleep(0.4)
-            got = sink.read().decode("utf-8", "replace")
-        check(
-            f"Unicode the layout cannot type: {UNICODE_SAMPLE}",
-            got.strip() == UNICODE_SAMPLE,
-            f"got {got.strip()!r}; {stats['unicode']} chars via spare-keycode remap",
-        )
+        if spare is None:
+            # The Wayland fallback is clipboard + ctrl+v, which xterm hands to
+            # the tty as a literal-next byte; nothing reaches `cat`.
+            print(f"  [{DIM}SKIP{RESET}] Unicode the layout cannot type: {UNICODE_SAMPLE}")
+            print(f"         {DIM}paste-based on {backend.name}; xterm has no ctrl+v to test against{RESET}")
+        else:
+            with Sink(session, sx, sy) as sink:
+                stats = kb.type_text(UNICODE_SAMPLE)
+                kb.key("Return")
+                time.sleep(0.3)
+                kb.key("ctrl+d")
+                time.sleep(0.4)
+                got = sink.read().decode("utf-8", "replace")
+            check(
+                f"Unicode the layout cannot type: {UNICODE_SAMPLE}",
+                got.strip() == UNICODE_SAMPLE,
+                f"got {got.strip()!r}; {stats['unicode']} chars via spare-keycode remap",
+            )
 
         # --- keys and chords with observable effects ---
         with Sink(session, sx, sy) as sink:
@@ -181,13 +191,14 @@ def run():
         )
 
         # --- spare keycodes are left as we found them ---
-        after = set(spare_keycodes())
-        check(
-            "the spare-keycode pool is restored after Unicode typing",
-            len(after) >= 1,
-            f"{len(after)} keycodes free; a leaked binding would persist "
-            "until logout",
-        )
+        if spare is not None:
+            after = set(backend.spare_keycodes())
+            check(
+                "the spare-keycode pool is restored after Unicode typing",
+                len(after) >= 1,
+                f"{len(after)} keycodes free; a leaked binding would persist "
+                "until logout",
+            )
 
         # --- alias handling ---
         ok_alias = True

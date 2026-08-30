@@ -12,21 +12,22 @@ keyboards.
 keymap, and are refused if a second, *differing* layout group is configured.
 
 **Unicode.** Raw scancodes cannot express characters the layout does not carry.
-The fallback temporarily binds a spare X keycode to the needed keysym, taps it,
-and restores it. That mutates global X state, so keycodes are read before use
-and restored in a finally.
+What happens then is the backend's business: X lends a spare keycode for one
+tap; Wayland has no such thing, so the run goes through the clipboard and a
+real ctrl+v.
 """
 
 import fcntl
 import os
 import random
 import re
-import subprocess
 import time
 from contextlib import contextmanager
 
 from . import _uapi as u
+from . import backend as _backend
 from . import config
+from .backend import BackendError
 from .keymap import Keymap, KeymapError
 from .watch import real_input_nodes
 
@@ -90,11 +91,6 @@ def wpm_to_interval(wpm):
 def interval_to_wpm(interval):
     return 60.0 / (max(interval, MIN_INTERVAL) * CHARS_PER_WORD)
 
-# X must process the MappingNotify before the remapped key is tapped, or the
-# character is silently dropped. Measured: the first character of a Unicode run
-# went missing without this.
-REMAP_SETTLE = 0.03
-
 # A modifier must reach X before the button event it is meant to qualify,
 # or the app sees a plain click.
 MODIFIER_SETTLE = 0.02
@@ -139,31 +135,10 @@ def held_physical_modifiers():
     return held
 
 
-def spare_keycodes():
-    """X keycodes currently bound to nothing.
-
-    Read before use: xdotool's own Unicode path and IBus mutate this same pool,
-    and clobbering a live mapping would break someone else's tool.
-    """
-    try:
-        out = subprocess.run(
-            ["xmodmap", "-pke"], capture_output=True, text=True, timeout=10
-        ).stdout
-    except (OSError, subprocess.SubprocessError):
-        return []
-    spare = []
-    for line in out.splitlines():
-        m = re.match(r"keycode\s+(\d+)\s*=\s*(.*)$", line)
-        if m and not m.group(2).strip():
-            kc = int(m.group(1))
-            if 9 <= kc <= 255 and kc - 8 <= 247:
-                spare.append(kc)
-    return spare
-
-
 class Keyboard:
     def __init__(self, session, keymap=None, strict_layout=True, wpm=None):
         self.session = session
+        self.backend = _backend.get()
         self.km = keymap or Keymap()
         self.strict_layout = strict_layout
         self.wpm = float(wpm) if wpm is not None else default_wpm()
@@ -239,16 +214,24 @@ class Keyboard:
 
         started = time.perf_counter()
         next_at = started
-        for ch in text:
-            entry = self.km.for_char(ch)
+        i = 0
+        while i < len(text):
+            entry = self.km.for_char(text[i])
             if entry:
                 dev.emit_batches(self._press_batches(*entry))
                 direct += 1
+                n = 1
             else:
-                # The remap round-trip already costs more than most intervals.
-                self._type_unicode(ch)
-                unicode_n += 1
-            step = interval
+                # Hand the whole foreign run over at once: the fallback costs
+                # more than any interval, and a paste wants the run intact.
+                j = i + 1
+                while j < len(text) and not self.km.for_char(text[j]):
+                    j += 1
+                self._type_foreign(text[i:j])
+                n = j - i
+                unicode_n += n
+            i += n
+            step = interval * n
             if jitter:
                 step *= 1.0 + random.uniform(-jitter, jitter)
             next_at += step
@@ -267,33 +250,11 @@ class Keyboard:
             "seconds": round(elapsed, 3),
         }
 
-    def _type_unicode(self, ch):
-        """Bind a spare X keycode to the character, tap it, put it back."""
-        spare = spare_keycodes()
-        if not spare:
-            raise KeyboardError(
-                f"cannot type {ch!r}: the layout has no key for it and no spare "
-                "X keycode is free to borrow"
-            )
-        kc = spare[0]
-        evdev = kc - 8
-        codepoint = ord(ch)
-        keysym = f"U{codepoint:04X}"
+    def _type_foreign(self, run):
         try:
-            subprocess.run(
-                ["xmodmap", "-e", f"keycode {kc} = {keysym}"],
-                capture_output=True, timeout=10, check=False,
-            )
-            time.sleep(REMAP_SETTLE)
-            self.session.keyboard.emit_batches(
-                [[(u.EV_KEY, evdev, 1)], [(u.EV_KEY, evdev, 0)]]
-            )
-            time.sleep(REMAP_SETTLE)
-        finally:
-            subprocess.run(
-                ["xmodmap", "-e", f"keycode {kc} = NoSymbol"],
-                capture_output=True, timeout=10, check=False,
-            )
+            self.backend.type_foreign(self, run)
+        except BackendError as exc:
+            raise KeyboardError(str(exc)) from exc
 
     def key(self, combo, repeat=1, gate=True):
         """A chord such as 'ctrl+s', 'ctrl+shift+t', 'Return', 'Page_Down'."""

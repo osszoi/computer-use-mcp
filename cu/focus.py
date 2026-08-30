@@ -10,16 +10,18 @@ own injected text back as a user turn.
 So: resolve our own process ancestry at startup, deny any window owned by it,
 and verify focus both before and after every burst.
 
-Activation here is an EWMH _NET_ACTIVE_WINDOW client message -- X protocol, not
-input injection -- so it does not weaken the driver-level guarantee.
+Activation is a request to the window manager (an EWMH client message on X, a
+focuswindow dispatch on Hyprland) -- not input injection -- so it does not
+weaken the driver-level guarantee.
 """
 
 import os
-import subprocess
 import time
 from contextlib import contextmanager
 
-from .windows import _xprops, active_window_id, window_at
+from . import backend as _backend
+from .backend import BackendError
+from .windows import active_window_id, window_at, window_props
 
 PID_CACHE_TTL = 1.0
 
@@ -60,11 +62,11 @@ def process_name(pid):
 
 
 def activate(wid, timeout=2.0):
-    """Focus a window via EWMH, then confirm it actually took."""
-    subprocess.run(
-        ["xdotool", "windowactivate", "--sync", str(wid)],
-        capture_output=True, timeout=timeout + 2, check=False,
-    )
+    """Ask the window manager to focus a window, then confirm it actually took."""
+    try:
+        _backend.get().activate(int(wid))
+    except BackendError:
+        return False
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         if active_window_id() == int(wid):
@@ -103,7 +105,7 @@ class FocusPolicy:
             self._cache.clear()
             self._cache_at = now
         if wid not in self._cache:
-            self._cache[wid] = _xprops(wid)
+            self._cache[wid] = window_props(wid)
         return self._cache[wid]
 
     def inspect(self, wid):

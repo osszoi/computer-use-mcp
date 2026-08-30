@@ -12,12 +12,17 @@ import struct
 import threading
 
 from . import _uapi as u
+from .device import VENDOR
 
 DEVICES_PATH = "/proc/bus/input/devices"
 
 
-def real_input_nodes(exclude_names=()):
-    """event nodes of physical devices, skipping our own virtual ones."""
+def real_input_nodes(exclude_names=(), exclude_vendors=(VENDOR,)):
+    """event nodes of physical devices, skipping our own virtual ones.
+
+    Ours are told apart by vendor id, never by name: they may deliberately carry
+    the same name as the user's real mouse.
+    """
     try:
         with open(DEVICES_PATH) as fh:
             blob = fh.read()
@@ -30,12 +35,22 @@ def real_input_nodes(exclude_names=()):
             continue
         name = ""
         handlers = ""
+        vendor = None
         for line in block.splitlines():
             if line.startswith('N: Name="'):
                 name = line[9:].rstrip('"')
             elif line.startswith("H: Handlers="):
                 handlers = line[12:]
+            elif line.startswith("I: "):
+                for field in line[3:].split():
+                    if field.startswith("Vendor="):
+                        try:
+                            vendor = int(field[7:], 16)
+                        except ValueError:
+                            pass
         if not name or any(x in name for x in exclude_names):
+            continue
+        if vendor in exclude_vendors:
             continue
         for token in handlers.split():
             if token.startswith("event"):
@@ -49,7 +64,7 @@ def real_input_nodes(exclude_names=()):
 class HardwareWatcher:
     """Counts events coming from physical input devices, in the background."""
 
-    def __init__(self, exclude_names=("claude-computer-use",)):
+    def __init__(self, exclude_names=()):
         self.nodes = real_input_nodes(exclude_names)
         self.events = 0
         self.sources = set()

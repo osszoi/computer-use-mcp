@@ -13,6 +13,7 @@ import sys
 import time
 
 from .servertest import Client, blocks, images_of, is_error, text_of
+from .session import PRODUCT_POINTER, VENDOR
 
 BOLD = "\033[1m"
 DIM = "\033[2m"
@@ -24,13 +25,17 @@ DEVICES = "/proc/bus/input/devices"
 
 
 def device_pairs():
-    """How many virtual pointer devices exist right now."""
+    """How many of our virtual pointers exist right now, by vendor id -- the
+    name is deliberately borrowed from a real mouse, so it cannot be counted."""
     try:
         with open(DEVICES) as fh:
-            return fh.read().count("claude-computer-use pointer")
+            blob = fh.read()
     except OSError:
         return 0
-
+    return sum(
+        1 for block in blob.split("\n\n")
+        if f"Vendor={VENDOR:04x} Product={PRODUCT_POINTER:04x}" in block
+    )
 
 class FastClient(Client):
     """A server that hands the driver back after 1s instead of 10."""

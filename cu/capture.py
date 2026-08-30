@@ -13,10 +13,11 @@ downscale is precisely the failure this design exists to prevent, and it
 produces clean exit codes with clicks landing at ~78% of the intended offset.
 """
 
-import shutil
-import subprocess
 import time
 from collections import OrderedDict
+
+from . import backend as _backend
+from .backend import BackendError
 
 # Above this, an image is resized by something we do not control.
 MAX_LONG_EDGE = 1568
@@ -73,26 +74,18 @@ class Frame:
 
 
 class Capturer:
-    def __init__(self, display=":0", screen_size=None):
-        self.display = display
-        if shutil.which("ffmpeg") is None:
-            raise CaptureError("ffmpeg not found; it is the capture backend")
-        self.width, self.height = screen_size or self._x_geometry()
+    def __init__(self, screen_size=None):
+        self.backend = _backend.get()
+        try:
+            self.width, self.height = screen_size or self.backend.screen_size()
+        except BackendError as exc:
+            raise CaptureError(str(exc)) from exc
         self._frames = OrderedDict()
         self._n = 0
 
-    @staticmethod
-    def _x_geometry():
-        out = subprocess.run(
-            ["xdotool", "getdisplaygeometry"], capture_output=True, text=True, timeout=5
-        )
-        if out.returncode != 0:
-            raise CaptureError("xdotool getdisplaygeometry failed")
-        w, h = out.stdout.split()
-        return int(w), int(h)
-
     def assert_geometry(self):
-        """A capture whose size disagrees with X means the coordinate space moved.
+        """A capture whose size disagrees with the display server means the
+        coordinate space moved.
 
         Enabling fractional scaling or plugging in a second monitor breaks the
         1:1 premise everything else rests on. Catch it at startup rather than as
@@ -102,30 +95,18 @@ class Capturer:
         w, h = png_size(png)
         if (w, h) != (self.width, self.height):
             raise CaptureError(
-                f"capture is {w}x{h} but X reports {self.width}x{self.height}. "
+                f"capture is {w}x{h} but the display server reports "
+                f"{self.width}x{self.height}. "
                 "Fractional scaling or a monitor change would do this; the 1:1 "
                 "coordinate mapping is not safe."
             )
         return w, h
 
     def _grab(self, x, y, w, h, scale_to=None):
-        cmd = [
-            "ffmpeg", "-loglevel", "error",
-            "-f", "x11grab",
-            "-draw_mouse", "1",
-            "-video_size", f"{w}x{h}",
-            "-i", f"{self.display}+{x},{y}",
-            "-frames:v", "1",
-        ]
-        if scale_to:
-            cmd += ["-vf", f"scale={scale_to[0]}:{scale_to[1]}:flags=lanczos"]
-        cmd += ["-f", "image2", "-c:v", "png", "-"]
-        proc = subprocess.run(cmd, capture_output=True, timeout=20)
-        if proc.returncode != 0 or not proc.stdout:
-            raise CaptureError(
-                f"ffmpeg x11grab failed: {proc.stderr.decode(errors='replace').strip()[:300]}"
-            )
-        return proc.stdout
+        try:
+            return self.backend.grab(x, y, w, h, scale_to=scale_to)
+        except BackendError as exc:
+            raise CaptureError(str(exc)) from exc
 
     def _register(self, origin, scale_x, scale_y, w, h, png, kind):
         self._n += 1
@@ -165,7 +146,7 @@ class Capturer:
         png = self._grab(x, y, w, h)
         aw, ah = png_size(png)
         if (aw, ah) != (w, h):
-            raise CaptureError(f"asked for {w}x{h}, ffmpeg returned {aw}x{ah}")
+            raise CaptureError(f"asked for {w}x{h}, capture returned {aw}x{ah}")
         return self._register((x, y), 1.0, 1.0, aw, ah, png, "zoom")
 
     def get(self, frame_id):

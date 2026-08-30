@@ -4,10 +4,13 @@ import fcntl
 import glob
 import os
 import struct
-import subprocess
 import time
 
 from . import _uapi as u
+
+# Our virtual devices' USB vendor id. Nothing real uses it, so it is how the
+# guards tell our own nodes from the user's hardware regardless of name.
+VENDOR = 0xC1A0
 
 
 class UinputError(RuntimeError):
@@ -34,6 +37,9 @@ class UinputDevice:
         self.held = set()
         self.sysname = None
         self.evdev_path = None
+        # What the display server calls us once bound; Hyprland slugs the name
+        # and suffixes duplicates, so it is not simply `name`.
+        self.shown_name = None
         # Called before every write. Raises to abort an in-flight sequence.
         self.abort_check = None
 
@@ -121,27 +127,6 @@ class UinputDevice:
                 return f"/dev/input/{os.path.basename(matches[0])}"
             time.sleep(0.002)
         raise UinputError(f"{self.name}: evdev node never appeared under {pattern}")
-
-    def wait_until_bound_by_x(self, timeout=3.0):
-        """The devnode exists ~0.5ms after create, but X binds at 46-70ms.
-
-        Injecting before X binds loses events silently, so poll for the real thing.
-        """
-        deadline = time.monotonic() + timeout
-        while time.monotonic() < deadline:
-            try:
-                out = subprocess.run(
-                    ["xinput", "list", "--name-only"],
-                    capture_output=True,
-                    text=True,
-                    timeout=2,
-                ).stdout
-            except (OSError, subprocess.SubprocessError):
-                return False
-            if self.name in out.splitlines():
-                return True
-            time.sleep(0.005)
-        return False
 
     def destroy(self):
         if self._fd is None:

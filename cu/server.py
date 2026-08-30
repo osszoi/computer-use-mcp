@@ -16,6 +16,7 @@ import base64
 import sys
 import time
 
+from . import backend as _backend
 from . import windows
 from .capture import CaptureError, Capturer
 from .focus import FocusError, FocusPolicy, activate
@@ -24,7 +25,6 @@ from .keyboard import Keyboard, KeyboardError
 from .keymap import Keymap, KeymapError
 from .lease import DriverLease
 from .protocol import Protocol, log
-from .x11 import X11
 
 NAME = "computer-use"
 VERSION = "0.1.0"
@@ -92,20 +92,20 @@ class Handler:
 
     def __init__(self):
         self.capturer = None
-        self.x11 = None
+        self.backend = None
         self.policy = None
         self.guards = None
         self.lease = None
         self._keymap = None
 
-    # --- lazy start, so tools/list works even if X is unavailable ---
+    # --- lazy start, so tools/list works even if the display is unavailable ---
 
     def _ensure_view(self):
         """Everything needed to look at the screen. No uinput, no lock."""
         if self.capturer is not None:
             return
-        self.x11 = X11()
-        width, height = self.x11.screen_size()
+        self.backend = _backend.get()
+        width, height = self.backend.screen_size()
         self.capturer = Capturer(screen_size=(width, height))
         self.capturer.assert_geometry()
         self.policy = FocusPolicy()
@@ -114,7 +114,7 @@ class Handler:
         self.lease = DriverLease(
             policy=self.policy, guards=self.guards, on_acquire=self._on_acquire
         ).start_watchdog()
-        log(f"view ready: {width}x{height}; driver acquired on demand")
+        log(f"view ready: {self.backend.name} {width}x{height}; driver acquired on demand")
 
     def _on_acquire(self, session):
         log(f"driver acquired: pointer {session.pointer.evdev_path}")
@@ -140,9 +140,9 @@ class Handler:
         if self.guards is not None:
             self.guards.__exit__(None, None, None)
             self.guards = None
-        if self.x11 is not None:
-            self.x11.close()
-            self.x11 = None
+        if self.backend is not None:
+            _backend.shutdown()
+            self.backend = None
 
     # --- tool declarations ---
 
@@ -248,13 +248,13 @@ class Handler:
         if extra:
             bits.append(extra)
         try:
-            bits.append(f"cursor={self.x11.query_pointer()}")
+            bits.append(f"cursor={self.backend.cursor()}")
         except Exception:
             pass
         try:
             wid = windows.active_window_id()
             if wid:
-                props = windows._xprops(wid)
+                props = windows.window_props(wid)
                 bits.append(
                     f"focused=0x{wid:x} {props.get('wm_class') or '?'} "
                     f"{(props.get('title') or '')[:48]!r}"
@@ -301,7 +301,7 @@ class Handler:
             lines = [f"{k}: {v}" for k, v in state.items()]
             return [self._text("\n".join(lines))]
         if what == "cursor":
-            return [self._text(f"cursor={self.x11.query_pointer()}")]
+            return [self._text(f"cursor={self.backend.cursor()}")]
         if what == "screen":
             return [self._text(
                 f"screen {self.width}x{self.height}\n"
@@ -326,7 +326,7 @@ class Handler:
                                + self._context())]
 
         if action == "cursor_position":
-            return [self._text(f"cursor={self.x11.query_pointer()}")]
+            return [self._text(f"cursor={self.backend.cursor()}")]
 
         if action == "wait":
             duration = min(float(args.get("duration", 1.0)), 10.0)

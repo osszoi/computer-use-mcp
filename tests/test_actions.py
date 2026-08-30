@@ -80,9 +80,16 @@ class TestPointerConfigNeutralisation(unittest.TestCase):
         # onto new devices by gnome-settings-daemon.
         import inspect
 
-        src = inspect.getsource(S.DriverSession.neutralize_pointer_config)
-        self.assertIn("Left Handed Enabled", src)
-        self.assertIn("Natural Scrolling Enabled", src)
+        from cu import backend_hypr, backend_x11
+
+        self.assertIn("pin_pointer_config",
+                      inspect.getsource(S.DriverSession.neutralize_pointer_config))
+        x11 = inspect.getsource(backend_x11.X11Backend.pin_pointer_config)
+        self.assertIn("Left Handed Enabled", x11)
+        self.assertIn("Natural Scrolling Enabled", x11)
+        hypr = inspect.getsource(backend_hypr.HyprlandBackend.pin_pointer_config)
+        self.assertIn("left_handed", hypr)
+        self.assertIn("natural_scroll", hypr)
 
 
 if __name__ == "__main__":

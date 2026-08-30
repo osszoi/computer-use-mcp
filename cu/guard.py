@@ -20,6 +20,7 @@ import time
 from contextlib import contextmanager
 from pathlib import Path
 
+from . import backend as _backend
 from . import config
 from .watch import HardwareWatcher
 
@@ -244,15 +245,8 @@ class SessionGuard:
         if now - at < self.ttl:
             return value
         try:
-            out = subprocess.run(
-                ["gdbus", "call", "--session",
-                 "--dest", "org.gnome.ScreenSaver",
-                 "--object-path", "/org/gnome/ScreenSaver",
-                 "--method", "org.gnome.ScreenSaver.GetActive"],
-                capture_output=True, text=True, timeout=3,
-            )
-            locked = "true" in out.stdout.lower()
-        except (OSError, subprocess.SubprocessError):
+            locked = _backend.get().screen_locked()
+        except Exception:
             # Fail closed: an unanswerable lock query during automation is
             # exactly when acting blind is worst.
             locked = True
