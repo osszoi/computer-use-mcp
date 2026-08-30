@@ -112,5 +112,17 @@ class TestLiveKeymap(unittest.TestCase):
         self.assertTrue(self.km.rule_names[2], "layout must not be empty")
 
 
+class TestNewlineIsReturn(unittest.TestCase):
+    def test_newline_resolves_to_return_not_linefeed(self):
+        from cu.keyboard import Keyboard
+
+        km = Keymap()
+        kb = Keyboard.__new__(Keyboard)
+        kb.km = km
+        self.assertEqual(kb._entry_for("\n"), km.for_keysym("Return"))
+        self.assertNotEqual(kb._entry_for("\n")[0], 101)  # KEY_LINEFEED
+        self.assertEqual(kb._entry_for("a"), km.for_char("a"))
+
+
 if __name__ == "__main__":
     unittest.main()

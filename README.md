@@ -405,6 +405,21 @@ $ python3 -m cu.keytest
 It types into a scratch xterm running `cat > file` and compares the bytes that
 actually arrived, so layout translation errors cannot hide.
 
+## Chaining
+
+A newline in typed text presses Return, as in `xdotool type` -- left to the
+keymap it resolved to `KEY_LINEFEED` (evdev 101), a key no physical keyboard
+has, so it silently did nothing. "Type the query and submit" is therefore one
+call: `type "broodyquest\n"`.
+
+For several inputs in a row, `action="batch"` takes `steps`, an ordered list of
+the same argument objects (`key`, `type`, clicks, `scroll`, `focus_window`,
+`wait`, ...), run under one driver lease with nothing observed between them.
+Each step is still gated individually -- rate cap, blind streak, focus, abort
+latch -- and the first failure stops the batch and names the step. The tool
+description tells the model to look again only after something changes what
+is on screen, not after every keystroke.
+
 ## Sharing one desktop between sessions
 
 The virtual devices can only be owned by one process at a time — two would

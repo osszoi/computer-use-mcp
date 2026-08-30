@@ -216,7 +216,7 @@ class Keyboard:
         next_at = started
         i = 0
         while i < len(text):
-            entry = self.km.for_char(text[i])
+            entry = self._entry_for(text[i])
             if entry:
                 dev.emit_batches(self._press_batches(*entry))
                 direct += 1
@@ -225,7 +225,7 @@ class Keyboard:
                 # Hand the whole foreign run over at once: the fallback costs
                 # more than any interval, and a paste wants the run intact.
                 j = i + 1
-                while j < len(text) and not self.km.for_char(text[j]):
+                while j < len(text) and not self._entry_for(text[j]):
                     j += 1
                 self._type_foreign(text[i:j])
                 n = j - i
@@ -249,6 +249,16 @@ class Keyboard:
             "wpm": round(len(text) / CHARS_PER_WORD / (elapsed / 60.0), 1) if elapsed else None,
             "seconds": round(elapsed, 3),
         }
+
+    def _entry_for(self, ch):
+        """A newline in typed text means Return, as in `xdotool type`.
+
+        Left to the keymap it resolves to KEY_LINEFEED (evdev 101), a key no
+        physical keyboard has, so the character silently did nothing.
+        """
+        if ch == "\n":
+            return self.km.for_keysym("Return")
+        return self.km.for_char(ch)
 
     def _type_foreign(self, run):
         try:

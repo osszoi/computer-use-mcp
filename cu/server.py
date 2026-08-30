@@ -47,6 +47,16 @@ mean raw screen coordinates.
 Put the cursor tip on the CENTRE of the target. Prefer keyboard shortcuts over
 mouse for menus, dropdowns and scrollbars -- they are far more reliable.
 
+CHAINING. Do not stop to look between steps that need no observation. A newline
+in `text` presses Return, so "type the query and submit" is ONE call:
+action="type", text="broodyquest\n". For several inputs in a row use
+action="batch" with `steps`, an ordered list of the same argument objects:
+  steps=[{"action":"key","text":"ctrl+l"}, {"action":"type","text":"youtube.com\n"}]
+  steps=[{"action":"left_click","coordinate":[x,y],"frame":"f4"}, {"action":"type","text":"query\n"}]
+Every step is still gated (focus, abort, rate) and the batch stops at the first
+failure, naming the step. Look again (zoom) only after something that changes
+what is on screen -- a page load, a dialog, a submit -- not after every keystroke.
+
 MODIFIERS. Pass `modifiers` to qualify a pointer action: ctrl+click, shift+click,
 ctrl+scroll to zoom. It works on every click, on left_click_drag and on scroll.
 A keyboard-only chord is action="key" with text="ctrl+s".
@@ -69,7 +79,13 @@ ACTIONS = [
     "screenshot", "zoom", "cursor_position", "mouse_move",
     "left_click", "right_click", "middle_click", "double_click", "triple_click",
     "left_click_drag", "left_mouse_down", "left_mouse_up",
-    "scroll", "type", "key", "hold_key", "wait", "focus_window", "resume",
+    "scroll", "type", "key", "hold_key", "wait", "focus_window", "resume", "batch",
+]
+
+# Steps a batch may contain: everything that acts, nothing that only looks.
+BATCH_ACTIONS = [
+    a for a in ACTIONS
+    if a not in ("screenshot", "zoom", "cursor_position", "resume", "batch")
 ]
 
 CLICKS = {
@@ -198,6 +214,14 @@ class Handler:
                                 "description": "typing speed override; defaults to config"},
                         "window_id": {"type": "string",
                                       "description": "window to focus, e.g. 0x2c00083"},
+                        "steps": {
+                            "type": "array",
+                            "items": {"type": "object"},
+                            "description": "for action='batch': ordered list of "
+                                           "argument objects, each with its own "
+                                           "`action`, run in one call with no "
+                                           "observation between them",
+                        },
                         "allow_own_window": {
                             "type": "boolean",
                             "description": "Bypass the refusal to touch Claude Code's "
@@ -362,24 +386,18 @@ class Handler:
             return self._frame_result(frame, "1:1 -- click from this frame.")
 
         if action == "focus_window":
-            wid = args.get("window_id")
-            if not wid:
-                raise ValueError("focus_window needs window_id")
-            target = int(wid, 16) if str(wid).startswith("0x") else int(wid)
-            denied, reason, _ = self.policy.inspect(target)
-            if denied:
-                raise FocusError(f"refusing to focus that window: {reason}")
-            ok = activate(target)
-            return [self._text(
-                f"{'focused' if ok else 'could not focus'} 0x{target:x}\n{self._context()}"
-            )]
+            return [self._text(f"{self._focus_window(args)}\n{self._context()}")]
+
+        allow_own = bool(args.get("allow_own_window"))
+
+        if action == "batch":
+            return self._batch(args.get("steps"), allow_own)
 
         # Everything below produces input, so it needs the driver. The lease is
         # taken here and handed back when idle, which is what lets another
         # Claude Code session use the desktop without this one exiting.
         self.guards.before_action(action)
         pre = self._pre_frame()
-        allow_own = bool(args.get("allow_own_window"))
 
         with self.lease.use() as s:
             if allow_own:
@@ -387,6 +405,66 @@ class Handler:
                 with s.unguarded("allow_own_window"):
                     return self._perform(s, action, args, frame_id, coord, pre, allow_own)
             return self._perform(s, action, args, frame_id, coord, pre, allow_own)
+
+    def _focus_window(self, args):
+        wid = args.get("window_id")
+        if not wid:
+            raise ValueError("focus_window needs window_id")
+        target = int(wid, 16) if str(wid).startswith("0x") else int(wid)
+        denied, reason, _ = self.policy.inspect(target)
+        if denied:
+            raise FocusError(f"refusing to focus that window: {reason}")
+        ok = activate(target)
+        return f"{'focused' if ok else 'could not focus'} 0x{target:x}"
+
+    def _batch(self, steps, allow_own):
+        """Several input actions under one lease, with nothing observed between.
+
+        Each step is gated exactly as if it were its own call: rate cap, blind
+        streak, focus, abort latch. The first failure stops the batch and names
+        the step, so the model knows how far it got.
+        """
+        if not isinstance(steps, list) or not steps:
+            raise ValueError("batch needs steps=[{action:..., ...}, ...]")
+        for n, step in enumerate(steps, 1):
+            if not isinstance(step, dict) or step.get("action") not in BATCH_ACTIONS:
+                raise ValueError(
+                    f"step {n}: action must be one of {BATCH_ACTIONS}, got "
+                    f"{step.get('action') if isinstance(step, dict) else step!r}"
+                )
+
+        lines = []
+        pre = self._pre_frame()
+        with self.lease.use() as s:
+            for n, step in enumerate(steps, 1):
+                action = step["action"]
+                try:
+                    if action == "wait":
+                        duration = min(float(step.get("duration", 1.0)), 10.0)
+                        self.guards.latch.check()
+                        time.sleep(duration)
+                        summary = f"waited {duration}s"
+                    elif action == "focus_window":
+                        summary = self._focus_window(step)
+                    else:
+                        self.guards.before_action(action)
+                        if allow_own:
+                            log(f"OVERRIDE: {action} allowed against our own window")
+                            with s.unguarded("allow_own_window"):
+                                out = self._perform(s, action, step, step.get("frame"),
+                                                    step.get("coordinate"), pre, allow_own)
+                        else:
+                            out = self._perform(s, action, step, step.get("frame"),
+                                                step.get("coordinate"), pre, allow_own)
+                        summary = out[0]["text"].split("\n", 1)[0]
+                except Exception as exc:
+                    done = "\n".join(lines) + ("\n" if lines else "")
+                    raise type(exc)(
+                        f"{done}step {n}/{len(steps)} ({action}) failed: {exc} -- "
+                        f"steps {n}..{len(steps)} did not run"
+                    ) from exc
+                lines.append(f"step {n}/{len(steps)}: {summary}")
+        return [self._text("\n".join(lines) + f"\n{self._context()}")]
 
     def _perform(self, s, action, args, frame_id, coord, pre, allow_own=False):
 
