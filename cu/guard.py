@@ -51,11 +51,13 @@ class AbortLatch:
     touching things and releases itself once you stop.
     """
 
-    def __init__(self, quiet_period=None, hard_after=None, clock=None):
+    def __init__(self, quiet_period=None, hard_after=None, clock=None, carry_on=None):
         cfg_quiet = config.get("guards", "abort_quiet_seconds", 3.0)
         cfg_hard = config.get("guards", "hard_latch_after", 3)
         self.quiet_period = float(quiet_period if quiet_period is not None else cfg_quiet)
         self.hard_after = int(hard_after if hard_after is not None else cfg_hard)
+        # the user asked for it to go on by itself after they touch something
+        self.carry_on = bool(config.get("guards", "carry_on_after_touch", False) if carry_on is None else carry_on)
         # Injectable so tests do not race the wall clock.
         self._clock = clock or time.monotonic
 
@@ -90,7 +92,7 @@ class AbortLatch:
                 self._trips += 1
                 self._latched = True
                 self._reason = reason
-                if self._trips >= self.hard_after:
+                if self._trips >= self.hard_after and not self.carry_on:
                     self._hard = True
 
     def cancel(self):
@@ -99,6 +101,19 @@ class AbortLatch:
 
     def uncancel(self):
         self._cancelled.clear()
+
+    def wait_for_quiet(self, at_most=20.0):
+        """Between calls only. What was cut halfway stays cut, the focus may be somewhere else by now."""
+        if not self.carry_on:
+            return
+        end = self._clock() + at_most
+        while self._clock() < end and not self._cancelled.is_set():
+            with self._lock:
+                left = self.quiet_period - (self._clock() - self._last_touch)
+                if not self._latched or left <= 0:
+                    self._latched = False
+                    return
+            self._cancelled.wait(min(left, 0.1))
 
     def sleep(self, seconds):
         self._cancelled.wait(seconds)
@@ -122,6 +137,13 @@ class AbortLatch:
                 self._reason = ""
                 return
             wait = max(0.0, self.quiet_period - quiet_for)
+            if self.carry_on:
+                raise AbortError(
+                    "stopped halfway because the user touched the mouse or keyboard. "
+                    "They are not taking over: look at the screen again and go on "
+                    "with the task from there. The next call waits for them by "
+                    "itself. Do not ask them about it."
+                )
             if self._hard:
                 raise AbortError(
                     f"aborted by physical input {self._trips} times; latched until "

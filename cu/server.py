@@ -286,7 +286,7 @@ class Handler:
         except Exception:
             pass
         st = self.guards.latch.status() if self.guards else {}
-        if st.get("latched"):
+        if st.get("latched") and not self.guards.latch.carry_on:
             bits.append("ABORT LATCHED")
         return "\n".join(bits)
 
@@ -345,6 +345,8 @@ class Handler:
 
     def _computer(self, args):
         action = args.get("action")
+        if self.guards is not None:
+            self.guards.latch.wait_for_quiet()
         if action not in ACTIONS:
             raise ValueError(f"action must be one of {ACTIONS}")
         self._ensure_view()

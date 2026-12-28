@@ -104,6 +104,39 @@ class TestAbortLatch(unittest.TestCase):
         latch.check()
         self.assertFalse(latch.latched)
 
+    def test_carries_on_after_any_number_of_touches(self):
+        clock = FakeClock()
+        latch = AbortLatch(quiet_period=1.0, hard_after=2, clock=clock, carry_on=True)
+        for _ in range(9):
+            latch.trip("mouse")
+            with self.assertRaises(AbortError) as ctx:
+                latch.check()
+            self.assertIn("go on", str(ctx.exception))
+            self.assertNotIn("ask the user", str(ctx.exception))
+            clock.advance(1.1)
+            latch.wait_for_quiet()
+            latch.check()
+
+    def test_carrying_on_waits_until_they_are_still(self):
+        latch = AbortLatch(quiet_period=0.3, carry_on=True)
+        latch.trip("mouse")
+        start = time.monotonic()
+        latch.wait_for_quiet()
+        self.assertGreaterEqual(time.monotonic() - start, 0.28)
+        latch.check()
+        latch.trip("mouse")
+        with self.assertRaises(AbortError):
+            latch.wait_for_quiet(at_most=0.05)
+            latch.check()
+
+    def test_never_carries_on_unless_told(self):
+        clock = FakeClock()
+        latch = AbortLatch(quiet_period=1.0, clock=clock, carry_on=False)
+        latch.trip("mouse")
+        latch.wait_for_quiet()
+        with self.assertRaises(AbortError):
+            latch.check()
+
     def test_refusal_tells_the_model_not_to_retry(self):
         latch = AbortLatch(quiet_period=10)
         latch.trip("physical input")

@@ -44,6 +44,7 @@ abort_quiet_seconds = 3.0
 # After this many aborts that were never explicitly resumed, stop auto-clearing
 # and require a deliberate resume. Stops a runaway from simply being waited out.
 hard_latch_after = 3
+carry_on_after_touch = false  # wait until you are still and go on, instead of stopping to ask; CU_CARRY_ON overrides
 
 # RATE CAPS.
 # A ceiling on how fast actions can be issued. Generous enough for real work

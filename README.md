@@ -481,6 +481,11 @@ it stays blocked while you are still touching things and releases itself once
 you stop. After `hard_latch_after` aborts that were never explicitly resumed it
 stops auto-clearing, so a runaway cannot simply be waited out.
 
+With `carry_on_after_touch = true` (or `CU_CARRY_ON=1`) a touch still cuts the
+action that is running, but the next one waits until you have been still for
+`abort_quiet_seconds` (`CU_ABORT_QUIET`) and then goes on, without hard latch
+and without telling the model to ask you. Off by default.
+
 Measured on this machine: **zero events across 30 device nodes in 8 seconds of
 idle**, so the watcher does not false-positive on a quiet desk.
 

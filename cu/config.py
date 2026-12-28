@@ -30,6 +30,7 @@ DEFAULTS = {
     "guards": {
         "abort_quiet_seconds": 3.0,
         "hard_latch_after": 3,
+        "carry_on_after_touch": False,
         "actions_per_minute": 240,
         "max_actions_without_capture": 25,
         "audit_capture_frames": True,
@@ -43,6 +44,8 @@ ENV_OVERRIDES = {
     "CU_WPM": ("typing", "wpm", float),
     "CU_JITTER": ("typing", "jitter", float),
     "CU_IDLE_RELEASE": ("driver", "idle_release_seconds", float),
+    "CU_CARRY_ON": ("guards", "carry_on_after_touch", lambda v: v.lower() in ("1", "true", "yes", "on")),
+    "CU_ABORT_QUIET": ("guards", "abort_quiet_seconds", float),
     "CU_ACQUIRE_TIMEOUT": ("driver", "acquire_timeout_seconds", float),
 }
 
@@ -84,7 +87,7 @@ def load(refresh=False):
             try:
                 merged.setdefault(section, {})[key] = cast(raw)
             except ValueError as exc:
-                raise RuntimeError(f"{env}={raw!r} is not a valid {cast.__name__}") from exc
+                raise RuntimeError(f"{env}={raw!r} is not valid") from exc
 
     _cache = merged
     _cache_path = path
