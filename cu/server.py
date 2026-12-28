@@ -309,6 +309,14 @@ class Handler:
 
     # --- dispatch ---
 
+    def cancel(self):
+        if self.guards is not None:
+            self.guards.latch.cancel()
+
+    def uncancel(self):
+        if self.guards is not None:
+            self.guards.latch.uncancel()
+
     def call(self, name, args):
         if name == "desktop_state":
             return self._desktop_state(args)
@@ -355,7 +363,7 @@ class Handler:
         if action == "wait":
             duration = min(float(args.get("duration", 1.0)), 10.0)
             self.guards.latch.check()
-            time.sleep(duration)
+            self.guards.latch.sleep(duration)
             return [self._text(f"waited {duration}s\n{self._context()}")]
 
         if action == "screenshot":
@@ -442,7 +450,7 @@ class Handler:
                     if action == "wait":
                         duration = min(float(step.get("duration", 1.0)), 10.0)
                         self.guards.latch.check()
-                        time.sleep(duration)
+                        self.guards.latch.sleep(duration)
                         summary = f"waited {duration}s"
                     elif action == "focus_window":
                         summary = self._focus_window(step)

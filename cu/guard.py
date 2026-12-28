@@ -66,6 +66,7 @@ class AbortLatch:
         self._last_touch = 0.0
         self._trips = 0
         self._local = threading.local()
+        self._cancelled = threading.Event()
 
     # -- state --
 
@@ -92,6 +93,17 @@ class AbortLatch:
                 if self._trips >= self.hard_after:
                     self._hard = True
 
+    def cancel(self):
+        """Stop the running call only. Unlike a trip it never counts towards the hard latch."""
+        self._cancelled.set()
+
+    def uncancel(self):
+        self._cancelled.clear()
+
+    def sleep(self, seconds):
+        self._cancelled.wait(seconds)
+        self.check()
+
     def touch(self):
         with self._lock:
             self._last_touch = self._clock()
@@ -99,6 +111,8 @@ class AbortLatch:
     def check(self):
         if self._depth:
             return  # never block our own cleanup
+        if self._cancelled.is_set():
+            raise AbortError("stopped: the client cancelled this call")
         with self._lock:
             if not self._latched:
                 return

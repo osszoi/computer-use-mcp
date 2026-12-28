@@ -10,7 +10,9 @@ stderr; a stray print corrupts the stream.
 """
 
 import json
+import queue
 import sys
+import threading
 import traceback
 
 # Echoed back when the client asks for one of these; otherwise we answer with
@@ -35,6 +37,9 @@ class Protocol:
         self.version = server_version
         self.handler = handler
         self.initialized = False
+        self._lock = threading.Lock()
+        self._current = None
+        self._cancelled = set()
 
     # --- framing ---
 
@@ -55,11 +60,9 @@ class Protocol:
     # --- dispatch ---
 
     def serve(self, stream=None):
-        stream = stream or sys.stdin
-        for line in stream:
-            line = line.strip()
-            if not line:
-                continue
+        lines = queue.Queue()
+        threading.Thread(target=self._read, args=(stream or sys.stdin, lines), daemon=True).start()
+        while (line := lines.get()) is not None:
             try:
                 msg = json.loads(line)
             except json.JSONDecodeError as exc:
@@ -71,6 +74,50 @@ class Protocol:
                 log("unhandled:", traceback.format_exc())
                 if isinstance(msg, dict) and msg.get("id") is not None:
                     self._error(msg.get("id"), INTERNAL_ERROR, str(exc))
+
+    def _read(self, stream, lines):
+        # its own thread so a cancel gets through while a tool is still running
+        try:
+            for line in stream:
+                line = line.strip()
+                if line and not self._cancel(line):
+                    lines.put(line)
+        finally:
+            lines.put(None)
+
+    def _cancel(self, line):
+        if '"notifications/cancelled"' not in line:
+            return False
+        try:
+            msg = json.loads(line)
+        except json.JSONDecodeError:
+            return False
+        if not isinstance(msg, dict) or msg.get("method") != "notifications/cancelled":
+            return False
+        mid = (msg.get("params") or {}).get("requestId")
+        with self._lock:
+            self._cancelled.add(mid)
+            if mid is not None and mid == self._current:
+                log(f"request {mid} cancelled")
+                self.handler.cancel()
+        return True
+
+    def _begin(self, mid):
+        with self._lock:
+            if mid in self._cancelled:
+                self._cancelled.discard(mid)
+                return False
+            self._current = mid
+            self.handler.uncancel()
+            return True
+
+    def _end(self, mid):
+        """False when the client gave up on it: a cancelled request gets no answer."""
+        with self._lock:
+            self._current = None
+            wanted = mid not in self._cancelled
+            self._cancelled.discard(mid)
+            return wanted
 
     def _dispatch(self, msg):
         if not isinstance(msg, dict) or msg.get("jsonrpc") != "2.0":
@@ -114,18 +161,20 @@ class Protocol:
             if not name:
                 self._error(mid, INVALID_PARAMS, "missing tool name")
                 return
+            if not self._begin(mid):
+                return
             try:
-                content = self.handler.call(name, args)
+                result = {"content": self.handler.call(name, args), "isError": False}
             except Exception as exc:
                 # A failed tool is a result with isError, not a protocol error:
                 # the model needs to read the reason and adapt.
                 log(f"tool {name} failed:", traceback.format_exc())
-                self._result(mid, {
+                result = {
                     "content": [{"type": "text", "text": f"{type(exc).__name__}: {exc}"}],
                     "isError": True,
-                })
-                return
-            self._result(mid, {"content": content, "isError": False})
+                }
+            if self._end(mid):
+                self._result(mid, result)
             return
 
         # We advertise no resources or prompts, but answering these keeps

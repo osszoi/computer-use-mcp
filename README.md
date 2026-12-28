@@ -453,6 +453,11 @@ acquire names the process holding it rather than just refusing.
 
 ## Guards
 
+**Cancel.** When the client cancels a call (Esc in Claude Code sends
+`notifications/cancelled`), it stops at the next keystroke or pointer step,
+releases whatever it was holding and the next call runs normally. It does not
+count towards the hard latch.
+
 **Touch to abort.** Any input from your real keyboard or mouse aborts whatever
 is in flight. The latch is checked *between emitted events*, so a drag stops
 mid-motion and a typed string stops mid-word rather than after finishing.
@@ -547,6 +552,7 @@ python3 -m cu.keytest     keyboard round-trip
 python3 -m cu.guardtest   guards (--live to abort it yourself)
 python3 -m cu.servertest  MCP server over a real pipe
 python3 -m cu.sharetest   two sessions sharing one desktop
+python3 -m cu.canceltest  a cancelled call stops halfway (no devices, types nothing)
 python3 -m cu.settings    what configuration is in effect
 python3 -m cu.typespeed   type a sample at a given WPM
 ```
