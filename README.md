@@ -285,8 +285,10 @@ rect land in transparent shadow and pass through to whatever is behind.
 
 ## Connecting it to Claude Code
 
+From the root of this repo:
+
 ```sh
-claude mcp add desktop -s user -- /home/eduardo/Work/personal/computer-use/bin/computer-use-mcp
+claude mcp add desktop -s user -- "$PWD/bin/computer-use-mcp"
 ```
 
 That writes a single entry to `~/.claude.json` saying how to *launch* the
